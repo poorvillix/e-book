@@ -29,7 +29,9 @@ import { updateCachedBookMeta } from '../services/bookCache';
 import { stripEpubExtension } from '../services/epubMeta';
 import {
   animateNewPageInOverStage,
+  animateSpreadTurnStage,
   launchTurnOutSnapshot,
+  mountSpreadTurnStage,
   mountStaticOldPageStage,
 } from '../services/pageFlipSnapshot';
 
@@ -370,7 +372,57 @@ export function ReaderView({
         return;
       }
 
-      // Single-page forward turn or double-page spread turn: lift/slide old page away immediately.
+      // Double-page spread 3D flip: freeze both old halves, navigate epub.js underneath,
+      // then print the new opposite half onto the turning leaf's back face so all 4 faces show real text.
+      if (spreadNow && effect === 'flip') {
+        const beforeCfi = currentCfiRef.current;
+        const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
+        const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
+        const handle = mountSpreadTurnStage(ctx, visualDir);
+        if (!handle) {
+          triggerSlideAnim(visualDir);
+          if (goBack) r.prev();
+          else r.next();
+          return;
+        }
+
+        const safetyTimer = window.setTimeout(() => {
+          if (handle.stage.isConnected) handle.stage.remove();
+        }, 1400);
+
+        try {
+          await (goBack ? r.prev() : r.next());
+        } catch {
+          window.clearTimeout(safetyTimer);
+          handle.stage.remove();
+          return;
+        }
+
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+        );
+        window.clearTimeout(safetyTimer);
+
+        const afterScrollLeft =
+          (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)?.scrollLeft ?? 0;
+        const didMove =
+          currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
+
+        if (
+          turnKeyRef.current !== token ||
+          renditionRef.current !== r ||
+          !handle.stage.isConnected ||
+          !didMove
+        ) {
+          handle.stage.remove();
+          return;
+        }
+
+        animateSpreadTurnStage(handle, ctx);
+        return;
+      }
+
+      // Single-page forward turn or cover-mode turn: lift/slide old page away immediately.
       const mounted = launchTurnOutSnapshot({
         ...ctx,
         effect,

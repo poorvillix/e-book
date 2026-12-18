@@ -124,7 +124,7 @@
 }
 
 .flip-face-back {
-  transform: rotateY(180deg);
+  transform: rotateY(180deg) translateZ(1px);
 }
 
 /* Single-page: left spine (horizontal book, 0 <-> -88deg keeps front face visible from frame 1) */

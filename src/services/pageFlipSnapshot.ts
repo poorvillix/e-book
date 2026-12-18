@@ -165,7 +165,7 @@ function captureVisiblePageCanvas(
     snapHtml.style.cssText = doc.documentElement.style.cssText;
     snapHtml.style.width = `${iframeRect.width}px`;
     snapHtml.style.height = `${iframeRect.height}px`;
-    snapHtml.style.overflow = 'visible';
+    snapHtml.style.setProperty('overflow', 'visible', 'important');
     if (doc.documentElement.dir) snapHtml.dir = doc.documentElement.dir;
 
     const snapBody = document.createElement('div');
@@ -174,7 +174,7 @@ function captureVisiblePageCanvas(
     // In an iframe, `overflow-y: hidden` on <body> propagates to the viewport instead of
     // clipping horizontal CSS columns; on a <div>, it forces computed `overflow-x: auto`,
     // clipping every column past page 1. Force `overflow: visible` here (clipBox clips it).
-    snapBody.style.overflow = 'visible';
+    snapBody.style.setProperty('overflow', 'visible', 'important');
     if (doc.body.dir) snapBody.dir = doc.body.dir;
 
     // Copy key computed typography/layout properties so column pagination matches
@@ -442,5 +442,165 @@ export function animateNewPageInOverStage(
 
   const durationMs = effect === 'cover' ? 320 : 380;
   attachCleanup(leaf, stage, durationMs);
+  return true;
+}
+
+export interface SpreadTurnHandle {
+  stage: HTMLDivElement;
+  leaf: HTMLDivElement;
+  visualDir: 'next' | 'prev';
+}
+
+/**
+ * Step 1 of double-page spread 3D flip:
+ * - Captures BOTH halves of the OLD spread (e.g., page 1 on the left, page 2 on the right).
+ * - Mounts the stationary old half (page 1 for next, page 4 for prev) as a flat base,
+ *   and mounts the un-animated flipping leaf holding the turning old half (page 2 for next,
+ *   page 3 for prev) so the old spread stays completely frozen while epub.js navigates.
+ */
+export function mountSpreadTurnStage(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): SpreadTurnHandle | null {
+  const { mainEl, viewerEl, overlayHost, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !overlayHost) return null;
+
+  const oldStationary = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+  const oldTurning = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+  if (!oldStationary || !oldTurning) return null;
+
+  overlayHost.innerHTML = '';
+
+  const stage = document.createElement('div');
+  stage.setAttribute('aria-hidden', 'true');
+  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10';
+
+  const isNext = visualDir === 'next';
+
+  // Stationary half stays flat with the old page (left half for next, right half for prev).
+  const stationaryHalf = document.createElement('div');
+  stationaryHalf.style.position = 'absolute';
+  stationaryHalf.style.top = '0';
+  stationaryHalf.style.bottom = '0';
+  stationaryHalf.style.width = '50%';
+  stationaryHalf.style.left = isNext ? '0' : '50%';
+  stationaryHalf.style.overflow = 'hidden';
+  stationaryHalf.style.backgroundColor = bgColor;
+  stationaryHalf.style.zIndex = '1';
+  oldStationary.canvas.style.width = '200%';
+  oldStationary.canvas.style.left = isNext ? '0' : '-100%';
+  stationaryHalf.appendChild(oldStationary.canvas);
+  stage.appendChild(stationaryHalf);
+
+  // Turning leaf starts flat at 0deg over the active half (right for next, left for prev).
+  const leaf = document.createElement('div');
+  leaf.className = 'flip-leaf';
+  leaf.style.position = 'absolute';
+  leaf.style.top = '0';
+  leaf.style.bottom = '0';
+  leaf.style.width = '50%';
+  leaf.style.left = isNext ? '50%' : '0';
+  leaf.style.pointerEvents = 'none';
+  leaf.style.zIndex = '3';
+  leaf.style.boxShadow = isNext
+    ? '14px 0 38px rgba(0,0,0,0.24), -2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 38px rgba(0,0,0,0.24), 2px 0 6px rgba(0,0,0,0.1)';
+
+  const frontFace = document.createElement('div');
+  frontFace.className = 'flip-face flip-face-front';
+  frontFace.style.backgroundColor = bgColor;
+  oldTurning.canvas.style.width = '200%';
+  oldTurning.canvas.style.left = isNext ? '-100%' : '0';
+  frontFace.appendChild(oldTurning.canvas);
+
+  const frontShade = document.createElement('div');
+  frontShade.className = 'animate-flip-front-shade-out pointer-events-none absolute inset-0';
+  frontShade.style.animationPlayState = 'paused';
+  frontShade.style.background = isNext
+    ? 'linear-gradient(to left, rgba(0,0,0,0.24), rgba(0,0,0,0.04) 35%, transparent)'
+    : 'linear-gradient(to right, rgba(0,0,0,0.24), rgba(0,0,0,0.04) 35%, transparent)';
+  frontShade.setAttribute('data-front-shade', 'true');
+  frontFace.appendChild(frontShade);
+
+  leaf.appendChild(frontFace);
+  stage.appendChild(leaf);
+  overlayHost.appendChild(stage);
+  void stage.offsetWidth;
+
+  return { stage, leaf, visualDir };
+}
+
+/**
+ * Step 2 of double-page spread 3D flip:
+ * - Captures the NEW spread's opposite half (page 3 for next, page 2 for prev) and prints it
+ *   onto the turning leaf's back face (rotated 180deg so it lands upright, not mirrored).
+ * - Starts the 0 -> -180deg (next) or 0 -> +180deg (prev) 3D flip so all 4 visible faces
+ *   display real text with zero blank paper back.
+ */
+export function animateSpreadTurnStage(
+  handle: SpreadTurnHandle,
+  ctx: SnapshotContext
+): boolean {
+  const { stage, leaf, visualDir } = handle;
+  const { mainEl, viewerEl, theme, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !stage.isConnected) return false;
+
+  const isNext = visualDir === 'next';
+  const newBack = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+
+  // Underlying shadow fading out on the revealed half & fading in on the covered half.
+  const underShadowReveal = document.createElement('div');
+  underShadowReveal.className = 'animate-flip-shadow-out pointer-events-none absolute inset-y-0';
+  underShadowReveal.style.width = '50%';
+  underShadowReveal.style.left = isNext ? '50%' : '0';
+  underShadowReveal.style.zIndex = '2';
+  underShadowReveal.style.background = isNext
+    ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)'
+    : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)';
+  stage.insertBefore(underShadowReveal, leaf);
+
+  const underShadowCover = document.createElement('div');
+  underShadowCover.className = 'animate-flip-shadow-in pointer-events-none absolute inset-y-0';
+  underShadowCover.style.width = '50%';
+  underShadowCover.style.left = isNext ? '0' : '50%';
+  underShadowCover.style.zIndex = '2';
+  underShadowCover.style.background = isNext
+    ? 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)'
+    : 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)';
+  stage.insertBefore(underShadowCover, leaf);
+
+  // Back face holds the NEW opposite page (left half = page 3 for next; right half = page 2 for prev).
+  const backFace = newBack
+    ? (() => {
+        const face = document.createElement('div');
+        face.className = 'flip-face flip-face-back';
+        face.style.backgroundColor = bgColor;
+        newBack.canvas.style.width = '200%';
+        newBack.canvas.style.left = isNext ? '0' : '-100%';
+        face.appendChild(newBack.canvas);
+
+        const backShade = document.createElement('div');
+        backShade.className = 'animate-flip-front-shade-in pointer-events-none absolute inset-0';
+        backShade.style.animationDuration = '480ms';
+        backShade.style.background = isNext
+          ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 35%, transparent)'
+          : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 35%, transparent)';
+        face.appendChild(backShade);
+        return face;
+      })()
+    : createPaperBackFace(theme, isNext);
+
+  leaf.appendChild(backFace);
+
+  const frontShade = leaf.querySelector('[data-front-shade="true"]') as HTMLElement | null;
+  if (frontShade) {
+    frontShade.style.animationDuration = '480ms';
+    frontShade.style.animationPlayState = 'running';
+  }
+
+  leaf.className = `flip-leaf ${isNext ? 'animate-flip-spread-next' : 'animate-flip-spread-prev'}`;
+  void leaf.offsetWidth;
+
+  attachCleanup(leaf, stage, 480);
   return true;
 }
