@@ -508,6 +508,32 @@ export function ReaderView({
     // Register initial theme via hook so each rendered chapter gets styled safely once mounted.
     rendition.themes.default(buildThemeRules(settingsRef.current));
 
+    // Inject the exact same Google Fonts stylesheet used in index.html into each chapter
+    // iframe so both the live reader and Shadow DOM flip snapshot render identical font metrics.
+    const GOOGLE_FONTS_HREF =
+      'https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;600;700&family=Noto+Serif+TC:wght@400;500;600;700&display=swap';
+    rendition.hooks.content.register((contents: { document?: Document }) => {
+      const iframeDoc = contents?.document;
+      if (!iframeDoc?.head) return;
+      if (!iframeDoc.documentElement.lang) {
+        iframeDoc.documentElement.lang = 'zh-Hant';
+      }
+      if (!iframeDoc.head.querySelector('link[data-inkpage-fonts="true"]')) {
+        const link = iframeDoc.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = GOOGLE_FONTS_HREF;
+        link.setAttribute('data-inkpage-fonts', 'true');
+        iframeDoc.head.appendChild(link);
+      }
+      // Wait briefly for cached fonts to resolve before epub.js finalizes column layout (bounded for offline).
+      if (iframeDoc.fonts?.ready) {
+        return Promise.race([
+          iframeDoc.fonts.ready.then(() => undefined),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+        ]);
+      }
+    });
+
     rendition.on('rendered', () => {
       if (!cancelled) {
         safeApplyTheme(rendition, settingsRef.current);

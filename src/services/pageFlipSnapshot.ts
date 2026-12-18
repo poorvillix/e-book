@@ -166,6 +166,7 @@ function captureVisiblePageCanvas(
     snapHtml.style.width = `${iframeRect.width}px`;
     snapHtml.style.height = `${iframeRect.height}px`;
     snapHtml.style.setProperty('overflow', 'visible', 'important');
+    snapHtml.lang = doc.documentElement.lang || 'zh-Hant';
     if (doc.documentElement.dir) snapHtml.dir = doc.documentElement.dir;
 
     const snapBody = document.createElement('div');
@@ -176,6 +177,7 @@ function captureVisiblePageCanvas(
     // clipping every column past page 1. Force `overflow: visible` here (clipBox clips it).
     snapBody.style.setProperty('overflow', 'visible', 'important');
     if (doc.body.dir) snapBody.dir = doc.body.dir;
+    if (doc.body.lang) snapBody.lang = doc.body.lang;
 
     // Copy key computed typography/layout properties so column pagination matches
     // the iframe even if inherited from a root/user-agent rule.
@@ -195,6 +197,18 @@ function captureVisiblePageCanvas(
       snapBody.style.direction = bodyCs.direction;
       snapBody.style.letterSpacing = bodyCs.letterSpacing;
       snapBody.style.textAlign = bodyCs.textAlign;
+      snapBody.style.paddingTop = bodyCs.paddingTop;
+      snapBody.style.paddingBottom = bodyCs.paddingBottom;
+      snapBody.style.paddingLeft = bodyCs.paddingLeft;
+      snapBody.style.paddingRight = bodyCs.paddingRight;
+      snapBody.style.marginTop = bodyCs.marginTop;
+      snapBody.style.marginBottom = bodyCs.marginBottom;
+      snapBody.style.marginLeft = bodyCs.marginLeft;
+      snapBody.style.marginRight = bodyCs.marginRight;
+      snapBody.style.columnWidth = bodyCs.columnWidth;
+      snapBody.style.columnGap = bodyCs.columnGap;
+      snapBody.style.wordBreak = bodyCs.wordBreak;
+      snapBody.style.overflowWrap = bodyCs.overflowWrap;
     }
 
     const clonedBody = document.importNode(doc.body, true) as HTMLElement;
