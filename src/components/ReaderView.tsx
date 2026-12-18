@@ -18,6 +18,7 @@ import {
   CachedBookRecord,
   FlowMode,
   FontFamily,
+  PageTurnEffect,
   ReaderSettings,
   ReaderTheme,
   ReadingProgress,
@@ -182,15 +183,30 @@ export function ReaderView({
   const [drawerTab, setDrawerTab] = useState<'toc' | 'bookmarks' | null>(null);
   const [showTypography, setShowTypography] = useState(false);
   const [savingBookmark, setSavingBookmark] = useState(false);
-  const [turnAnim, setTurnAnim] = useState<'next' | 'prev' | null>(null);
+  const [turnState, setTurnState] = useState<{ dir: 'next' | 'prev'; key: number } | null>(null);
+  const turnKeyRef = useRef(0);
+  const [isWideScreen, setIsWideScreen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 800 : false
+  );
 
   const displayTitle = bookRecord.title || stripEpubExtension(bookRecord.name);
   const themeStyle = THEME_STYLES[settings.theme];
   const bookBookmarks = bookmarks.filter((b) => b.bookId === bookRecord.id);
+  const pageTurnEffect: PageTurnEffect = settings.pageTurnEffect || 'flip';
+  const isSpread =
+    settings.flowMode === 'paginated' && (settings.spreadMode || 'auto') === 'auto' && isWideScreen;
 
   writingModeRef.current = settings.writingMode;
   flowModeRef.current = settings.flowMode;
   settingsRef.current = settings;
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 800px)');
+    const onChange = (e: MediaQueryListEvent) => setIsWideScreen(e.matches);
+    setIsWideScreen(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   // Auto-hide the brief onboarding hint shortly after the book becomes ready.
   useEffect(() => {
@@ -244,14 +260,18 @@ export function ReaderView({
   }, []);
 
   const triggerTurnAnim = useCallback((dir: 'next' | 'prev') => {
+    const effect = settingsRef.current.pageTurnEffect || 'flip';
+    if (effect === 'none') return;
     if (animTimerRef.current !== null) {
       window.clearTimeout(animTimerRef.current);
     }
-    setTurnAnim(null);
-    window.requestAnimationFrame(() => {
-      setTurnAnim(dir);
-      animTimerRef.current = window.setTimeout(() => setTurnAnim(null), 210);
-    });
+    turnKeyRef.current += 1;
+    const key = turnKeyRef.current;
+    const duration = effect === 'flip' ? 460 : effect === 'cover' ? 300 : 220;
+    setTurnState({ dir, key });
+    animTimerRef.current = window.setTimeout(() => {
+      setTurnState((prev) => (prev && prev.key === key ? null : prev));
+    }, duration);
   }, []);
 
   const goPrev = useCallback(() => {
@@ -318,6 +338,7 @@ export function ReaderView({
       flow: isScrolled ? 'scrolled-doc' : 'paginated',
       manager: 'default',
       spread: isScrolled ? 'none' : settings.spreadMode || 'auto',
+      minSpreadWidth: 800,
       allowScriptedContent: false,
     });
     renditionRef.current = rendition;
@@ -583,7 +604,11 @@ export function ReaderView({
     });
 
   const animClass =
-    turnAnim === 'next' ? 'animate-page-next' : turnAnim === 'prev' ? 'animate-page-prev' : '';
+    pageTurnEffect === 'slide' && turnState
+      ? turnState.dir === 'next'
+        ? 'animate-page-next'
+        : 'animate-page-prev'
+      : '';
 
   return (
     <div
@@ -790,32 +815,61 @@ export function ReaderView({
               </div>
             </div>
 
-            {/* Spread mode (only in paginated mode) */}
+            {/* Spread mode & page-turn effect (only in paginated mode) */}
             {settings.flowMode === 'paginated' && (
-              <div>
-                <p className="mb-1.5 font-medium opacity-70">版面</p>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      { id: 'auto', label: '雙頁（自動）' },
-                      { id: 'none', label: '單頁' },
-                    ] as { id: SpreadMode; label: string }[]
-                  ).map((sp) => (
-                    <button
-                      key={sp.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ spreadMode: sp.id })}
-                      className={`rounded-xl border py-1.5 font-medium ${
-                        (settings.spreadMode || 'auto') === sp.id
-                          ? 'border-amber-500 bg-amber-500/15'
-                          : 'border-current/15 hover:bg-black/5'
-                      }`}
-                    >
-                      {sp.label}
-                    </button>
-                  ))}
+              <>
+                <div>
+                  <p className="mb-1.5 font-medium opacity-70">版面</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'auto', label: '雙頁（自動）' },
+                        { id: 'none', label: '單頁' },
+                      ] as { id: SpreadMode; label: string }[]
+                    ).map((sp) => (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ spreadMode: sp.id })}
+                        className={`rounded-xl border py-1.5 font-medium ${
+                          (settings.spreadMode || 'auto') === sp.id
+                            ? 'border-amber-500 bg-amber-500/15'
+                            : 'border-current/15 hover:bg-black/5'
+                        }`}
+                      >
+                        {sp.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+
+                <div>
+                  <p className="mb-1.5 font-medium opacity-70">翻頁效果</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'flip', label: '立體翻書' },
+                        { id: 'cover', label: '覆蓋' },
+                        { id: 'slide', label: '滑動' },
+                        { id: 'none', label: '無' },
+                      ] as { id: PageTurnEffect; label: string }[]
+                    ).map((ef) => (
+                      <button
+                        key={ef.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ pageTurnEffect: ef.id })}
+                        className={`rounded-xl border py-1.5 font-medium ${
+                          pageTurnEffect === ef.id
+                            ? 'border-amber-500 bg-amber-500/15'
+                            : 'border-current/15 hover:bg-black/5'
+                        }`}
+                      >
+                        {ef.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
             )}
 
             {/* Writing mode */}
@@ -848,13 +902,88 @@ export function ReaderView({
       )}
 
       {/* Main reader viewport with generous safe-area margins */}
-      <main className="relative flex-1 overflow-hidden">
+      <main className="book-stage relative flex-1 overflow-hidden">
         <div
           ref={viewerRef}
           className={`h-full w-full px-3 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(24px,env(safe-area-inset-top))] sm:px-10 sm:py-8 ${
             settings.flowMode === 'paginated' ? 'touch-pan-y' : ''
           } ${animClass}`}
         />
+
+        {/* Subtle center spine crease shadow in double-page spread mode */}
+        {isSpread && ready && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-1/2 z-[5] w-12 -translate-x-1/2"
+            style={{
+              background:
+                settings.theme === 'dark'
+                  ? 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.42) 48%, rgba(255,255,255,0.04) 50%, rgba(0,0,0,0.42) 52%, rgba(0,0,0,0))'
+                  : 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.08) 47%, rgba(0,0,0,0.16) 50%, rgba(0,0,0,0.08) 53%, rgba(0,0,0,0))',
+            }}
+          />
+        )}
+
+        {/* 3D Book Flip overlay */}
+        {settings.flowMode === 'paginated' && pageTurnEffect === 'flip' && turnState && (
+          <div key={turnState.key} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+            {/* Soft reveal shadow fading out on the newly exposed page */}
+            <div
+              className="animate-flip-shadow absolute inset-0"
+              style={{
+                background:
+                  turnState.dir === 'next'
+                    ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 60%, transparent)'
+                    : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 60%, transparent)',
+              }}
+            />
+            {/* Turning paper leaf */}
+            <div
+              className={`absolute inset-y-0 ${
+                isSpread
+                  ? turnState.dir === 'next'
+                    ? 'animate-flip-spread-next left-1/2 w-1/2'
+                    : 'animate-flip-spread-prev left-0 w-1/2'
+                  : turnState.dir === 'next'
+                    ? 'animate-flip-single-next inset-x-0'
+                    : 'animate-flip-single-prev inset-x-0'
+              }`}
+              style={{
+                backgroundColor: themeStyle.bg,
+                backgroundImage:
+                  settings.theme === 'dark'
+                    ? turnState.dir === 'next'
+                      ? 'linear-gradient(to right, rgba(0,0,0,0.45), rgba(255,255,255,0.04) 18%, rgba(0,0,0,0.2) 85%, rgba(0,0,0,0.5))'
+                      : 'linear-gradient(to left, rgba(0,0,0,0.45), rgba(255,255,255,0.04) 18%, rgba(0,0,0,0.2) 85%, rgba(0,0,0,0.5))'
+                    : turnState.dir === 'next'
+                      ? 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(255,255,255,0.25) 16%, rgba(0,0,0,0.03) 82%, rgba(0,0,0,0.18))'
+                      : 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(255,255,255,0.25) 16%, rgba(0,0,0,0.03) 82%, rgba(0,0,0,0.18))',
+                boxShadow:
+                  turnState.dir === 'next'
+                    ? '14px 0 36px rgba(0,0,0,0.26), -2px 0 8px rgba(0,0,0,0.12)'
+                    : '-14px 0 36px rgba(0,0,0,0.26), 2px 0 8px rgba(0,0,0,0.12)',
+              }}
+            />
+          </div>
+        )}
+
+        {/* Cover (paper slide-off) overlay */}
+        {settings.flowMode === 'paginated' && pageTurnEffect === 'cover' && turnState && (
+          <div key={turnState.key} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+            <div
+              className={`absolute inset-0 ${
+                turnState.dir === 'next' ? 'animate-cover-next' : 'animate-cover-prev'
+              }`}
+              style={{
+                backgroundColor: themeStyle.bg,
+                boxShadow:
+                  turnState.dir === 'next'
+                    ? '18px 0 42px rgba(0,0,0,0.28)'
+                    : '-18px 0 42px rgba(0,0,0,0.28)',
+              }}
+            />
+          </div>
+        )}
 
         {!ready && !loadError && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm opacity-70">

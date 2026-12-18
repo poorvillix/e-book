@@ -3,6 +3,7 @@ export type FontFamily = 'serif' | 'sans';
 export type FlowMode = 'paginated' | 'scrolled';
 export type WritingMode = 'horizontal' | 'vertical';
 export type SpreadMode = 'auto' | 'none';
+export type PageTurnEffect = 'flip' | 'cover' | 'slide' | 'none';
 
 export interface UserProfile {
   name: string;
@@ -20,6 +21,7 @@ export interface ReaderSettings {
   flowMode: FlowMode;
   writingMode: WritingMode;
   spreadMode: SpreadMode;
+  pageTurnEffect: PageTurnEffect;
   updatedAt: number;
 }
 
@@ -33,6 +35,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   flowMode: 'paginated',
   writingMode: 'horizontal',
   spreadMode: 'auto',
+  pageTurnEffect: 'flip',
   updatedAt: 0,
 };
 
