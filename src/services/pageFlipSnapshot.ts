@@ -1,12 +1,9 @@
-import { ReaderTheme } from '../types';
+import { ReaderTheme, WritingMode } from '../types';
 
-export interface SnapshotTurnOptions {
+export interface SnapshotContext {
   mainEl: HTMLElement | null;
   viewerEl: HTMLElement | null;
   overlayHost: HTMLElement | null;
-  effect: 'flip' | 'cover';
-  dir: 'next' | 'prev';
-  isSpread: boolean;
   theme: ReaderTheme;
   bgColor: string;
 }
@@ -19,131 +16,100 @@ const BACK_FACE_BG: Record<ReaderTheme, string> = {
 
 const MAX_SNAPSHOT_HTML_CHARS = 700_000;
 
-function collectInlineStyles(doc: Document): string {
+function rewriteRootSelectors(selector: string): string {
+  return selector
+    .split(',')
+    .map((part) =>
+      part
+        .replace(/(^|[\s>+~,(])html(?=$|[\s>+~,.#:[)])/gi, '$1.snap-html')
+        .replace(/(^|[\s>+~,(])body(?=$|[\s>+~,.#:[)])/gi, '$1.snap-body')
+    )
+    .join(',');
+}
+
+function serializeRuleList(rules: CSSRuleList): string {
   const parts: string[] = [];
-  for (const sheet of Array.from(doc.styleSheets)) {
-    try {
-      const rules = sheet.cssRules;
-      if (!rules) continue;
-      for (const rule of Array.from(rules)) {
-        parts.push(rule.cssText);
-      }
-    } catch {
-      // Skip cross-origin stylesheets that block cssRules access.
+  for (const rule of Array.from(rules)) {
+    if (rule instanceof CSSStyleRule) {
+      parts.push(`${rewriteRootSelectors(rule.selectorText)} { ${rule.style.cssText} }`);
+    } else if (rule instanceof CSSMediaRule) {
+      parts.push(`@media ${rule.conditionText} { ${serializeRuleList(rule.cssRules)} }`);
+    } else if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule) {
+      parts.push(`@supports ${rule.conditionText} { ${serializeRuleList(rule.cssRules)} }`);
+    } else {
+      parts.push(rule.cssText);
     }
   }
   return parts.join('\n');
 }
 
-function buildClonedDocumentRoot(doc: Document): HTMLElement | null {
-  const htmlLen = doc.body?.innerHTML?.length || 0;
-  if (htmlLen === 0 || htmlLen > MAX_SNAPSHOT_HTML_CHARS) return null;
-
-  const clonedRoot = doc.documentElement.cloneNode(true) as HTMLElement;
-  clonedRoot.querySelectorAll('script').forEach((el) => el.remove());
-
-  // Inline readable stylesheets synchronously to avoid any flash of unstyled text
-  // while the cloned iframe mounts for the flip animation.
-  const cssText = collectInlineStyles(doc);
-  if (cssText) {
-    clonedRoot.querySelectorAll('link[rel="stylesheet"]').forEach((el) => el.remove());
-    let head = clonedRoot.querySelector('head');
-    if (!head) {
-      head = doc.createElement('head');
-      clonedRoot.insertBefore(head, clonedRoot.firstChild);
+function collectShadowStyles(doc: Document): string {
+  const parts: string[] = [
+    ':host { display: block; contain: layout style; pointer-events: none; }',
+    '.snap-html { display: block; margin: 0; padding: 0; box-sizing: border-box; }',
+    '.snap-body { display: block; box-sizing: border-box; }',
+  ];
+  for (const sheet of Array.from(doc.styleSheets)) {
+    try {
+      if (sheet.cssRules) parts.push(serializeRuleList(sheet.cssRules));
+    } catch {
+      // Skip cross-origin stylesheets.
     }
-    const styleEl = doc.createElement('style');
-    styleEl.setAttribute('data-snapshot-css', 'true');
-    styleEl.textContent = cssText;
-    head.appendChild(styleEl);
   }
+  return parts.join('\n');
+}
 
-  return clonedRoot;
+function sanitizeClonedSubtree(root: HTMLElement): void {
+  root.querySelectorAll('script, iframe, object, embed').forEach((el) => el.remove());
+  const all = [root, ...Array.from(root.querySelectorAll<HTMLElement>('*'))];
+  for (const el of all) {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on')) {
+        el.removeAttribute(attr.name);
+      } else if (
+        (name === 'href' || name === 'src' || name === 'xlink:href') &&
+        attr.value.trim().toLowerCase().startsWith('javascript:')
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+}
+
+interface CapturedPageCanvas {
+  canvas: HTMLDivElement;
 }
 
 /**
- * Captures a fast, synchronous DOM snapshot of the currently visible epub.js page
- * (no html2canvas / pixel rasterization) and animates it flipping or sliding off
- * while the real reader switches to the next page underneath immediately.
+ * Captures the currently visible epub.js page into a Shadow DOM div matching <main> 1:1.
+ * Uses Shadow DOM (no <iframe>) to avoid sandboxed about:blank console warnings and
+ * keep style isolation while remaining fast and synchronous.
  */
-export function launchPageSnapshotTurn(opts: SnapshotTurnOptions): boolean {
-  const { mainEl, viewerEl, overlayHost, effect, dir, isSpread, theme, bgColor } = opts;
-  if (!mainEl || !viewerEl || !overlayHost) return false;
-
+function captureVisiblePageCanvas(
+  mainEl: HTMLElement,
+  viewerEl: HTMLElement,
+  bgColor: string
+): CapturedPageCanvas | null {
   const container = viewerEl.querySelector('.epub-container') as HTMLElement | null;
   const iframe = viewerEl.querySelector('iframe') as HTMLIFrameElement | null;
   const doc = iframe?.contentDocument;
-  if (!container || !iframe || !doc?.documentElement) return false;
+  if (!container || !iframe || !doc?.documentElement || !doc?.body) return null;
+
+  const htmlLen = doc.body.innerHTML?.length || 0;
+  if (htmlLen === 0 || htmlLen > MAX_SNAPSHOT_HTML_CHARS) return null;
 
   const mainRect = mainEl.getBoundingClientRect();
   const containerRect = container.getBoundingClientRect();
   const iframeRect = iframe.getBoundingClientRect();
-  if (mainRect.width <= 0 || containerRect.width <= 0 || iframeRect.width <= 0) return false;
+  if (mainRect.width <= 0 || containerRect.width <= 0 || iframeRect.width <= 0) return null;
 
-  let clonedRoot: HTMLElement | null = null;
-  try {
-    clonedRoot = buildClonedDocumentRoot(doc);
-  } catch {
-    return false;
-  }
-  if (!clonedRoot) return false;
-
-  // Clear any previous in-flight overlay immediately before mounting a new one.
-  overlayHost.innerHTML = '';
-
-  const stage = document.createElement('div');
-  stage.setAttribute('aria-hidden', 'true');
-  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden';
-
-  // Soft shadow fading out on the newly revealed page underneath.
-  const underShadow = document.createElement('div');
-  underShadow.className = 'animate-flip-shadow absolute inset-0';
-  if (effect === 'flip' && isSpread) {
-    underShadow.style.background =
-      dir === 'next'
-        ? 'linear-gradient(to right, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)'
-        : 'linear-gradient(to left, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)';
-  } else {
-    underShadow.style.background =
-      dir === 'next'
-        ? 'linear-gradient(to right, rgba(0,0,0,0.2), rgba(0,0,0,0.04) 55%, transparent)'
-        : 'linear-gradient(to left, rgba(0,0,0,0.2), rgba(0,0,0,0.04) 55%, transparent)';
-  }
-  stage.appendChild(underShadow);
-
-  // Leaf wrapper (full screen for single-page / cover; half screen for spread 3D flip).
-  const leaf = document.createElement('div');
-  leaf.style.position = 'absolute';
-  leaf.style.top = '0';
-  leaf.style.bottom = '0';
-  leaf.style.pointerEvents = 'none';
-
-  const isSpreadFlip = effect === 'flip' && isSpread;
-  if (isSpreadFlip) {
-    leaf.style.width = '50%';
-    leaf.style.left = dir === 'next' ? '50%' : '0';
-  } else {
-    leaf.style.left = '0';
-    leaf.style.right = '0';
-  }
-
-  leaf.style.boxShadow =
-    dir === 'next'
-      ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
-      : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
-
-  // Front face showing the actual old page text.
-  const frontFace = document.createElement('div');
-  frontFace.className = effect === 'flip' ? 'flip-face' : 'absolute inset-0 overflow-hidden';
-  frontFace.style.backgroundColor = bgColor;
-
-  // Full-size canvas matching <main> 1:1 (shifted left by -100% when showing right half of a spread).
   const fullCanvas = document.createElement('div');
   fullCanvas.style.position = 'absolute';
   fullCanvas.style.top = '0';
   fullCanvas.style.bottom = '0';
-  fullCanvas.style.width = isSpreadFlip ? '200%' : '100%';
-  fullCanvas.style.left = isSpreadFlip && dir === 'next' ? '-100%' : '0';
+  fullCanvas.style.left = '0';
+  fullCanvas.style.width = '100%';
   fullCanvas.style.overflow = 'hidden';
   fullCanvas.style.backgroundColor = bgColor;
 
@@ -155,79 +121,65 @@ export function launchPageSnapshotTurn(opts: SnapshotTurnOptions): boolean {
   clipBox.style.height = `${containerRect.height}px`;
   clipBox.style.overflow = 'hidden';
 
-  const snapIframe = document.createElement('iframe');
-  snapIframe.setAttribute('sandbox', 'allow-same-origin');
-  snapIframe.setAttribute('tabindex', '-1');
-  snapIframe.style.position = 'absolute';
-  snapIframe.style.left = '0';
-  snapIframe.style.top = '0';
-  snapIframe.style.width = `${iframeRect.width}px`;
-  snapIframe.style.height = `${iframeRect.height}px`;
-  snapIframe.style.border = '0';
-  snapIframe.style.pointerEvents = 'none';
-  snapIframe.style.transform = `translate(${iframeRect.left - containerRect.left}px, ${iframeRect.top - containerRect.top}px)`;
+  const shadowHost = document.createElement('div');
+  shadowHost.style.position = 'absolute';
+  shadowHost.style.left = '0';
+  shadowHost.style.top = '0';
+  shadowHost.style.width = `${iframeRect.width}px`;
+  shadowHost.style.height = `${iframeRect.height}px`;
+  shadowHost.style.transform = `translate(${iframeRect.left - containerRect.left}px, ${iframeRect.top - containerRect.top}px)`;
 
-  clipBox.appendChild(snapIframe);
-  fullCanvas.appendChild(clipBox);
-  frontFace.appendChild(fullCanvas);
-
-  // Subtle shading overlay on front face during flip to enhance 3D depth.
-  if (effect === 'flip') {
-    const frontShade = document.createElement('div');
-    frontShade.className = 'animate-flip-front-shade pointer-events-none absolute inset-0';
-    frontShade.style.background =
-      dir === 'next'
-        ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)'
-        : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)';
-    frontFace.appendChild(frontShade);
-  }
-
-  leaf.appendChild(frontFace);
-
-  // Back face (tinted paper back so text never appears mirrored after crossing 90deg).
-  if (effect === 'flip') {
-    const backFace = document.createElement('div');
-    backFace.className = 'flip-face flip-face-back';
-    backFace.style.backgroundColor = BACK_FACE_BG[theme];
-    backFace.style.backgroundImage =
-      theme === 'dark'
-        ? dir === 'next'
-          ? 'linear-gradient(to left, rgba(0,0,0,0.45), rgba(255,255,255,0.03) 20%, rgba(0,0,0,0.2))'
-          : 'linear-gradient(to right, rgba(0,0,0,0.45), rgba(255,255,255,0.03) 20%, rgba(0,0,0,0.2))'
-        : dir === 'next'
-          ? 'linear-gradient(to left, rgba(0,0,0,0.12), rgba(255,255,255,0.2) 18%, rgba(0,0,0,0.04))'
-          : 'linear-gradient(to right, rgba(0,0,0,0.12), rgba(255,255,255,0.2) 18%, rgba(0,0,0,0.04))';
-    leaf.appendChild(backFace);
-  }
-
-  stage.appendChild(leaf);
-  overlayHost.appendChild(stage);
-
-  // Populate cloned DOM synchronously once the iframe is attached to the document.
   try {
-    const snapDoc = snapIframe.contentDocument;
-    if (!snapDoc || !snapDoc.documentElement) {
-      stage.remove();
-      return false;
+    const shadow = shadowHost.attachShadow({ mode: 'open' });
+    const styleEl = document.createElement('style');
+    styleEl.textContent = collectShadowStyles(doc);
+    shadow.appendChild(styleEl);
+
+    const snapHtml = document.createElement('div');
+    snapHtml.className = `snap-html ${doc.documentElement.className || ''}`.trim();
+    snapHtml.style.cssText = doc.documentElement.style.cssText;
+    snapHtml.style.width = `${iframeRect.width}px`;
+    snapHtml.style.height = `${iframeRect.height}px`;
+    if (doc.documentElement.dir) snapHtml.dir = doc.documentElement.dir;
+
+    const snapBody = document.createElement('div');
+    snapBody.className = `snap-body ${doc.body.className || ''}`.trim();
+    snapBody.style.cssText = doc.body.style.cssText;
+    if (doc.body.dir) snapBody.dir = doc.body.dir;
+
+    const clonedBody = doc.body.cloneNode(true) as HTMLElement;
+    sanitizeClonedSubtree(clonedBody);
+    while (clonedBody.firstChild) {
+      snapBody.appendChild(clonedBody.firstChild);
     }
-    const imported = snapDoc.importNode(clonedRoot, true);
-    snapDoc.replaceChild(imported, snapDoc.documentElement);
+
+    snapHtml.appendChild(snapBody);
+    shadow.appendChild(snapHtml);
   } catch {
-    stage.remove();
-    return false;
+    return null;
   }
 
-  // Assign animation class and force reflow so the snapshot paints at 0% immediately.
-  if (effect === 'cover') {
-    leaf.className = dir === 'next' ? 'animate-cover-next' : 'animate-cover-prev';
-  } else if (isSpread) {
-    leaf.className = `flip-leaf ${dir === 'next' ? 'animate-flip-spread-next' : 'animate-flip-spread-prev'}`;
-  } else {
-    leaf.className = `flip-leaf ${dir === 'next' ? 'animate-flip-single-next' : 'animate-flip-single-prev'}`;
-  }
-  void leaf.offsetWidth;
+  clipBox.appendChild(shadowHost);
+  fullCanvas.appendChild(clipBox);
+  return { canvas: fullCanvas };
+}
 
-  const durationMs = effect === 'cover' ? 320 : isSpread ? 480 : 420;
+function createPaperBackFace(theme: ReaderTheme, shadowOnLeft: boolean): HTMLDivElement {
+  const backFace = document.createElement('div');
+  backFace.className = 'flip-face flip-face-back';
+  backFace.style.backgroundColor = BACK_FACE_BG[theme];
+  backFace.style.backgroundImage =
+    theme === 'dark'
+      ? shadowOnLeft
+        ? 'linear-gradient(to left, rgba(0,0,0,0.45), rgba(255,255,255,0.03) 20%, rgba(0,0,0,0.2))'
+        : 'linear-gradient(to right, rgba(0,0,0,0.45), rgba(255,255,255,0.03) 20%, rgba(0,0,0,0.2))'
+      : shadowOnLeft
+        ? 'linear-gradient(to left, rgba(0,0,0,0.12), rgba(255,255,255,0.2) 18%, rgba(0,0,0,0.04))'
+        : 'linear-gradient(to right, rgba(0,0,0,0.12), rgba(255,255,255,0.2) 18%, rgba(0,0,0,0.04))';
+  return backFace;
+}
+
+function attachCleanup(leaf: HTMLElement, stage: HTMLElement, durationMs: number): void {
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
@@ -235,7 +187,207 @@ export function launchPageSnapshotTurn(opts: SnapshotTurnOptions): boolean {
     stage.remove();
   };
   leaf.addEventListener('animationend', cleanup, { once: true });
-  window.setTimeout(cleanup, durationMs + 160);
+  window.setTimeout(cleanup, durationMs + 180);
+}
 
+/**
+ * Animates the OLD page lifting/sliding away to reveal the new page underneath.
+ * Used for:
+ * - Single-page forward turns (hinged on fixed spine: left for horizontal, right for vertical)
+ * - Double-page spread turns in either direction (hinged on center spine)
+ */
+export function launchTurnOutSnapshot(
+  ctx: SnapshotContext & {
+    effect: 'flip' | 'cover';
+    isSpread: boolean;
+    visualDir: 'next' | 'prev';
+    writingMode: WritingMode;
+  }
+): boolean {
+  const { mainEl, viewerEl, overlayHost, effect, isSpread, visualDir, writingMode, theme, bgColor } =
+    ctx;
+  if (!mainEl || !viewerEl || !overlayHost) return false;
+
+  const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+  if (!captured) return false;
+
+  overlayHost.innerHTML = '';
+
+  const stage = document.createElement('div');
+  stage.setAttribute('aria-hidden', 'true');
+  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden';
+
+  const isSpreadFlip = effect === 'flip' && isSpread;
+  const spineLeft = isSpreadFlip
+    ? visualDir === 'next'
+    : writingMode !== 'vertical';
+  const towardLeft = isSpread ? visualDir === 'next' : spineLeft;
+
+  const underShadow = document.createElement('div');
+  underShadow.className = 'animate-flip-shadow-out absolute inset-0';
+  if (isSpreadFlip) {
+    underShadow.style.background =
+      visualDir === 'next'
+        ? 'linear-gradient(to right, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)'
+        : 'linear-gradient(to left, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)';
+  } else {
+    underShadow.style.background = towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0.2), rgba(0,0,0,0.04) 55%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.2), rgba(0,0,0,0.04) 55%, transparent)';
+  }
+  stage.appendChild(underShadow);
+
+  const leaf = document.createElement('div');
+  leaf.style.position = 'absolute';
+  leaf.style.top = '0';
+  leaf.style.bottom = '0';
+  leaf.style.pointerEvents = 'none';
+
+  if (isSpreadFlip) {
+    leaf.style.width = '50%';
+    leaf.style.left = visualDir === 'next' ? '50%' : '0';
+    captured.canvas.style.width = '200%';
+    captured.canvas.style.left = visualDir === 'next' ? '-100%' : '0';
+  } else {
+    leaf.style.left = '0';
+    leaf.style.right = '0';
+  }
+
+  leaf.style.boxShadow = towardLeft
+    ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
+
+  const frontFace = document.createElement('div');
+  frontFace.className = effect === 'flip' ? 'flip-face' : 'absolute inset-0 overflow-hidden';
+  frontFace.style.backgroundColor = bgColor;
+  frontFace.appendChild(captured.canvas);
+
+  if (effect === 'flip') {
+    const shade = document.createElement('div');
+    shade.className = 'animate-flip-front-shade-out pointer-events-none absolute inset-0';
+    shade.style.background = towardLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)';
+    frontFace.appendChild(shade);
+  }
+
+  leaf.appendChild(frontFace);
+  if (effect === 'flip') {
+    leaf.appendChild(createPaperBackFace(theme, towardLeft));
+  }
+
+  stage.appendChild(leaf);
+  overlayHost.appendChild(stage);
+
+  if (effect === 'cover') {
+    leaf.className = towardLeft ? 'animate-cover-out-left' : 'animate-cover-out-right';
+  } else if (isSpreadFlip) {
+    leaf.className = `flip-leaf ${visualDir === 'next' ? 'animate-flip-spread-next' : 'animate-flip-spread-prev'}`;
+  } else {
+    leaf.className = `flip-leaf ${spineLeft ? 'animate-flip-out-left' : 'animate-flip-out-right'}`;
+  }
+  void leaf.offsetWidth;
+
+  const durationMs = effect === 'cover' ? 320 : isSpreadFlip ? 480 : 420;
+  attachCleanup(leaf, stage, durationMs);
+  return true;
+}
+
+/**
+ * Step 1 of single-page backward turn: freezes the OLD page as a flat static base layer
+ * so we can switch epub.js underneath and then flip the NEW (previous) page back down
+ * from the fixed book spine (left for horizontal, right for vertical).
+ */
+export function mountStaticOldPageStage(ctx: SnapshotContext): HTMLDivElement | null {
+  const { mainEl, viewerEl, overlayHost, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !overlayHost) return null;
+
+  const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+  if (!captured) return null;
+
+  overlayHost.innerHTML = '';
+
+  const stage = document.createElement('div');
+  stage.setAttribute('aria-hidden', 'true');
+  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden';
+
+  const base = document.createElement('div');
+  base.className = 'absolute inset-0 overflow-hidden';
+  base.style.backgroundColor = bgColor;
+  base.appendChild(captured.canvas);
+  stage.appendChild(base);
+
+  overlayHost.appendChild(stage);
+  void stage.offsetWidth;
+  return stage;
+}
+
+/**
+ * Step 2 of single-page backward turn: captures the newly displayed previous page
+ * and flips/slides it back down from the fixed book spine over the static old page.
+ */
+export function animateNewPageInOverStage(
+  stage: HTMLDivElement,
+  ctx: SnapshotContext & {
+    effect: 'flip' | 'cover';
+    writingMode: WritingMode;
+  }
+): boolean {
+  const { mainEl, viewerEl, effect, writingMode, theme, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !stage.isConnected) return false;
+
+  const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
+  if (!captured) {
+    stage.remove();
+    return false;
+  }
+
+  const spineLeft = writingMode !== 'vertical';
+
+  const underShadow = document.createElement('div');
+  underShadow.className = 'animate-flip-shadow-in absolute inset-0';
+  underShadow.style.background = spineLeft
+    ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 55%, transparent)'
+    : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 55%, transparent)';
+  stage.appendChild(underShadow);
+
+  const leaf = document.createElement('div');
+  leaf.style.position = 'absolute';
+  leaf.style.inset = '0';
+  leaf.style.pointerEvents = 'none';
+  leaf.style.boxShadow = spineLeft
+    ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
+
+  const frontFace = document.createElement('div');
+  frontFace.className = effect === 'flip' ? 'flip-face' : 'absolute inset-0 overflow-hidden';
+  frontFace.style.backgroundColor = bgColor;
+  frontFace.appendChild(captured.canvas);
+
+  if (effect === 'flip') {
+    const shade = document.createElement('div');
+    shade.className = 'animate-flip-front-shade-in pointer-events-none absolute inset-0';
+    shade.style.background = spineLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.05) 35%, transparent)';
+    frontFace.appendChild(shade);
+  }
+
+  leaf.appendChild(frontFace);
+  if (effect === 'flip') {
+    leaf.appendChild(createPaperBackFace(theme, spineLeft));
+  }
+
+  stage.appendChild(leaf);
+
+  if (effect === 'cover') {
+    leaf.className = spineLeft ? 'animate-cover-in-left' : 'animate-cover-in-right';
+  } else {
+    leaf.className = `flip-leaf ${spineLeft ? 'animate-flip-in-left' : 'animate-flip-in-right'}`;
+  }
+  void leaf.offsetWidth;
+
+  const durationMs = effect === 'cover' ? 320 : 420;
+  attachCleanup(leaf, stage, durationMs);
   return true;
 }

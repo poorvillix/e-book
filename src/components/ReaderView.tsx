@@ -27,7 +27,11 @@ import {
 } from '../types';
 import { updateCachedBookMeta } from '../services/bookCache';
 import { stripEpubExtension } from '../services/epubMeta';
-import { launchPageSnapshotTurn } from '../services/pageFlipSnapshot';
+import {
+  animateNewPageInOverStage,
+  launchTurnOutSnapshot,
+  mountStaticOldPageStage,
+} from '../services/pageFlipSnapshot';
 
 interface ReaderViewProps {
   bookRecord: CachedBookRecord;
@@ -277,41 +281,103 @@ export function ReaderView({
   }, []);
 
   const performTurn = useCallback(
-    (visualDir: 'next' | 'prev') => {
+    async (visualDir: 'next' | 'prev') => {
       const r = renditionRef.current;
       if (!r) return;
       setShowChrome(false);
       setShowTypography(false);
       setShowHint(false);
 
+      turnKeyRef.current += 1;
+      const token = turnKeyRef.current;
+
       const isPaginated = flowModeRef.current === 'paginated';
       const currentSettings = settingsRef.current;
       const effect = currentSettings.pageTurnEffect || 'flip';
+      const writingMode = writingModeRef.current;
+      const spreadNow = isSpreadRef.current;
       const goBack =
-        visualDir === 'prev'
-          ? writingModeRef.current !== 'vertical'
-          : writingModeRef.current === 'vertical';
+        visualDir === 'prev' ? writingMode !== 'vertical' : writingMode === 'vertical';
 
-      if (isPaginated) {
-        if (effect === 'flip' || effect === 'cover') {
-          const t = THEME_STYLES[currentSettings.theme];
-          const mounted = launchPageSnapshotTurn({
-            mainEl: mainRef.current,
-            viewerEl: viewerRef.current,
-            overlayHost: overlayHostRef.current,
-            effect,
-            dir: visualDir,
-            isSpread: isSpreadRef.current,
-            theme: currentSettings.theme,
-            bgColor: t.bg,
-          });
-          if (!mounted) triggerSlideAnim(visualDir);
-        } else if (effect === 'slide') {
-          triggerSlideAnim(visualDir);
-        }
+      if (!isPaginated || effect === 'none') {
+        if (goBack) r.prev();
+        else r.next();
+        return;
       }
 
-      // Switch immediately underneath (0ms delay) so the new page is ready as the old leaf lifts.
+      if (effect === 'slide') {
+        triggerSlideAnim(visualDir);
+        if (goBack) r.prev();
+        else r.next();
+        return;
+      }
+
+      const t = THEME_STYLES[currentSettings.theme];
+      const ctx = {
+        mainEl: mainRef.current,
+        viewerEl: viewerRef.current,
+        overlayHost: overlayHostRef.current,
+        theme: currentSettings.theme,
+        bgColor: t.bg,
+      };
+
+      // Single-page backward turn: freeze old page, load previous page underneath,
+      // then flip/slide the previous page back down from the fixed book spine.
+      if (goBack && !spreadNow) {
+        const beforeCfi = currentCfiRef.current;
+        const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
+        const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
+        const stage = mountStaticOldPageStage(ctx);
+        if (!stage) {
+          triggerSlideAnim(visualDir);
+          r.prev();
+          return;
+        }
+
+        const safetyTimer = window.setTimeout(() => {
+          if (stage.isConnected) stage.remove();
+        }, 1200);
+
+        try {
+          await r.prev();
+        } catch {
+          window.clearTimeout(safetyTimer);
+          stage.remove();
+          return;
+        }
+
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        window.clearTimeout(safetyTimer);
+
+        const afterScrollLeft =
+          (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)?.scrollLeft ?? 0;
+        const didMove =
+          currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
+
+        if (
+          turnKeyRef.current !== token ||
+          renditionRef.current !== r ||
+          !stage.isConnected ||
+          !didMove
+        ) {
+          stage.remove();
+          return;
+        }
+
+        animateNewPageInOverStage(stage, { ...ctx, effect, writingMode });
+        return;
+      }
+
+      // Single-page forward turn or double-page spread turn: lift/slide old page away immediately.
+      const mounted = launchTurnOutSnapshot({
+        ...ctx,
+        effect,
+        isSpread: spreadNow,
+        visualDir,
+        writingMode,
+      });
+      if (!mounted) triggerSlideAnim(visualDir);
+
       if (goBack) r.prev();
       else r.next();
     },
