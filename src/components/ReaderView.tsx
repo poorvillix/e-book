@@ -27,6 +27,7 @@ import {
 } from '../types';
 import { updateCachedBookMeta } from '../services/bookCache';
 import { stripEpubExtension } from '../services/epubMeta';
+import { launchPageSnapshotTurn } from '../services/pageFlipSnapshot';
 
 interface ReaderViewProps {
   bookRecord: CachedBookRecord;
@@ -154,7 +155,9 @@ export function ReaderView({
   onAddBookmark,
   onRemoveBookmark,
 }: ReaderViewProps) {
+  const mainRef = useRef<HTMLElement | null>(null);
   const viewerRef = useRef<HTMLDivElement | null>(null);
+  const overlayHostRef = useRef<HTMLDivElement | null>(null);
   const bookRef = useRef<Book | null>(null);
   const renditionRef = useRef<Rendition | null>(null);
   const tocRef = useRef<NavItem[]>([]);
@@ -170,6 +173,7 @@ export function ReaderView({
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
   const flowModeRef = useRef<FlowMode>(settings.flowMode);
   const settingsRef = useRef<ReaderSettings>(settings);
+  const isSpreadRef = useRef(false);
 
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -199,6 +203,7 @@ export function ReaderView({
   writingModeRef.current = settings.writingMode;
   flowModeRef.current = settings.flowMode;
   settingsRef.current = settings;
+  isSpreadRef.current = isSpread;
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 800px)');
@@ -259,19 +264,16 @@ export function ReaderView({
     }
   }, []);
 
-  const triggerTurnAnim = useCallback((dir: 'next' | 'prev') => {
-    const effect = settingsRef.current.pageTurnEffect || 'flip';
-    if (effect === 'none') return;
+  const triggerSlideAnim = useCallback((dir: 'next' | 'prev') => {
     if (animTimerRef.current !== null) {
       window.clearTimeout(animTimerRef.current);
     }
     turnKeyRef.current += 1;
     const key = turnKeyRef.current;
-    const duration = effect === 'flip' ? 940 : effect === 'cover' ? 550 : 390;
     setTurnState({ dir, key });
     animTimerRef.current = window.setTimeout(() => {
       setTurnState((prev) => (prev && prev.key === key ? null : prev));
-    }, duration);
+    }, 240);
   }, []);
 
   const performTurn = useCallback(
@@ -283,28 +285,37 @@ export function ReaderView({
       setShowHint(false);
 
       const isPaginated = flowModeRef.current === 'paginated';
-      const effect = settingsRef.current.pageTurnEffect || 'flip';
+      const currentSettings = settingsRef.current;
+      const effect = currentSettings.pageTurnEffect || 'flip';
       const goBack =
         visualDir === 'prev'
           ? writingModeRef.current !== 'vertical'
           : writingModeRef.current === 'vertical';
 
-      if (isPaginated) triggerTurnAnim(visualDir);
-
-      const delay = isPaginated && (effect === 'flip' || effect === 'cover') ? 85 : 0;
-      const run = () => {
-        if (renditionRef.current !== r) return;
-        if (goBack) r.prev();
-        else r.next();
-      };
-
-      if (delay > 0) {
-        window.setTimeout(run, delay);
-      } else {
-        run();
+      if (isPaginated) {
+        if (effect === 'flip' || effect === 'cover') {
+          const t = THEME_STYLES[currentSettings.theme];
+          const mounted = launchPageSnapshotTurn({
+            mainEl: mainRef.current,
+            viewerEl: viewerRef.current,
+            overlayHost: overlayHostRef.current,
+            effect,
+            dir: visualDir,
+            isSpread: isSpreadRef.current,
+            theme: currentSettings.theme,
+            bgColor: t.bg,
+          });
+          if (!mounted) triggerSlideAnim(visualDir);
+        } else if (effect === 'slide') {
+          triggerSlideAnim(visualDir);
+        }
       }
+
+      // Switch immediately underneath (0ms delay) so the new page is ready as the old leaf lifts.
+      if (goBack) r.prev();
+      else r.next();
     },
-    [triggerTurnAnim]
+    [triggerSlideAnim]
   );
 
   const goPrev = useCallback(() => performTurn('prev'), [performTurn]);
@@ -535,6 +546,9 @@ export function ReaderView({
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
       }
+      if (overlayHostRef.current) {
+        overlayHostRef.current.innerHTML = '';
+      }
       flushProgress();
       try {
         rendition.destroy();
@@ -634,12 +648,11 @@ export function ReaderView({
       );
     });
 
-  const animClass =
-    pageTurnEffect === 'slide' && turnState
-      ? turnState.dir === 'next'
-        ? 'animate-page-next'
-        : 'animate-page-prev'
-      : '';
+  const animClass = turnState
+    ? turnState.dir === 'next'
+      ? 'animate-page-next'
+      : 'animate-page-prev'
+    : '';
 
   return (
     <div
@@ -933,7 +946,7 @@ export function ReaderView({
       )}
 
       {/* Main reader viewport with generous safe-area margins */}
-      <main className="book-stage relative flex-1 overflow-hidden">
+      <main ref={mainRef} className="book-stage relative flex-1 overflow-hidden">
         <div
           ref={viewerRef}
           className={`h-full w-full px-3 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(24px,env(safe-area-inset-top))] sm:px-10 sm:py-8 ${
@@ -955,66 +968,12 @@ export function ReaderView({
           />
         )}
 
-        {/* 3D Book Flip overlay */}
-        {settings.flowMode === 'paginated' && pageTurnEffect === 'flip' && turnState && (
-          <div key={turnState.key} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
-            {/* Soft reveal shadow fading out on the newly exposed page */}
-            <div
-              className="animate-flip-shadow absolute inset-0"
-              style={{
-                background:
-                  turnState.dir === 'next'
-                    ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 60%, transparent)'
-                    : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 60%, transparent)',
-              }}
-            />
-            {/* Turning paper leaf */}
-            <div
-              className={`absolute inset-y-0 ${
-                isSpread
-                  ? turnState.dir === 'next'
-                    ? 'animate-flip-spread-next left-1/2 w-1/2'
-                    : 'animate-flip-spread-prev left-0 w-1/2'
-                  : turnState.dir === 'next'
-                    ? 'animate-flip-single-next inset-x-0'
-                    : 'animate-flip-single-prev inset-x-0'
-              }`}
-              style={{
-                backgroundColor: themeStyle.bg,
-                backgroundImage:
-                  settings.theme === 'dark'
-                    ? turnState.dir === 'next'
-                      ? 'linear-gradient(to right, rgba(0,0,0,0.45), rgba(255,255,255,0.04) 18%, rgba(0,0,0,0.2) 85%, rgba(0,0,0,0.5))'
-                      : 'linear-gradient(to left, rgba(0,0,0,0.45), rgba(255,255,255,0.04) 18%, rgba(0,0,0,0.2) 85%, rgba(0,0,0,0.5))'
-                    : turnState.dir === 'next'
-                      ? 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(255,255,255,0.25) 16%, rgba(0,0,0,0.03) 82%, rgba(0,0,0,0.18))'
-                      : 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(255,255,255,0.25) 16%, rgba(0,0,0,0.03) 82%, rgba(0,0,0,0.18))',
-                boxShadow:
-                  turnState.dir === 'next'
-                    ? '14px 0 36px rgba(0,0,0,0.26), -2px 0 8px rgba(0,0,0,0.12)'
-                    : '-14px 0 36px rgba(0,0,0,0.26), 2px 0 8px rgba(0,0,0,0.12)',
-              }}
-            />
-          </div>
-        )}
-
-        {/* Cover (paper slide-off) overlay */}
-        {settings.flowMode === 'paginated' && pageTurnEffect === 'cover' && turnState && (
-          <div key={turnState.key} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
-            <div
-              className={`absolute inset-0 ${
-                turnState.dir === 'next' ? 'animate-cover-next' : 'animate-cover-prev'
-              }`}
-              style={{
-                backgroundColor: themeStyle.bg,
-                boxShadow:
-                  turnState.dir === 'next'
-                    ? '18px 0 42px rgba(0,0,0,0.28)'
-                    : '-18px 0 42px rgba(0,0,0,0.28)',
-              }}
-            />
-          </div>
-        )}
+        {/* Host for synchronous real-text DOM snapshot page-turn overlays */}
+        <div
+          ref={overlayHostRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+        />
 
         {!ready && !loadError && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm opacity-70">

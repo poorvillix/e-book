@@ -16,8 +16,8 @@
 /* Slide effect */
 @keyframes pageTurnNext {
   0% {
-    opacity: 0.3;
-    transform: translateX(28px);
+    opacity: 0.45;
+    transform: translateX(22px);
   }
   100% {
     opacity: 1;
@@ -27,8 +27,8 @@
 
 @keyframes pageTurnPrev {
   0% {
-    opacity: 0.3;
-    transform: translateX(-28px);
+    opacity: 0.45;
+    transform: translateX(-22px);
   }
   100% {
     opacity: 1;
@@ -37,146 +37,125 @@
 }
 
 .animate-page-next {
-  animation: pageTurnNext 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: pageTurnNext 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .animate-page-prev {
-  animation: pageTurnPrev 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: pageTurnPrev 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Cover (paper sheet slide-off) effect */
+/* Cover (real-text paper sheet slide-off, Kindle/WeRead style) */
 @keyframes coverSheetNext {
   0% {
-    transform: translateX(0);
-    opacity: 0.98;
+    transform: translate3d(0, 0, 0);
   }
   100% {
-    transform: translateX(-104%);
-    opacity: 0.92;
+    transform: translate3d(-102%, 0, 0);
   }
 }
 
 @keyframes coverSheetPrev {
   0% {
-    transform: translateX(0);
-    opacity: 0.98;
+    transform: translate3d(0, 0, 0);
   }
   100% {
-    transform: translateX(104%);
-    opacity: 0.92;
+    transform: translate3d(102%, 0, 0);
   }
 }
 
 .animate-cover-next {
-  animation: coverSheetNext 520ms cubic-bezier(0.28, 0.84, 0.32, 1) forwards;
+  will-change: transform;
+  animation: coverSheetNext 320ms cubic-bezier(0.22, 0.9, 0.28, 1) forwards;
 }
 
 .animate-cover-prev {
-  animation: coverSheetPrev 520ms cubic-bezier(0.28, 0.84, 0.32, 1) forwards;
+  will-change: transform;
+  animation: coverSheetPrev 320ms cubic-bezier(0.22, 0.9, 0.28, 1) forwards;
 }
 
-/* 3D Book Flip (single-page: hinged on side, ~0.9s) */
+/* 3D Book Flip (real-text DOM snapshot, single-page) */
 .book-stage {
-  perspective: 2400px;
+  perspective: 2200px;
+}
+
+.flip-leaf {
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.flip-face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flip-face-back {
+  transform: rotateY(180deg);
 }
 
 @keyframes flipSingleNext {
   0% {
     transform: rotateY(0deg);
-    opacity: 0.98;
-  }
-  65% {
-    opacity: 0.9;
-  }
-  88% {
-    opacity: 0.5;
   }
   100% {
-    transform: rotateY(-112deg);
-    opacity: 0;
+    transform: rotateY(-108deg);
   }
 }
 
 @keyframes flipSinglePrev {
   0% {
     transform: rotateY(0deg);
-    opacity: 0.98;
-  }
-  65% {
-    opacity: 0.9;
-  }
-  88% {
-    opacity: 0.5;
   }
   100% {
-    transform: rotateY(112deg);
-    opacity: 0;
+    transform: rotateY(108deg);
   }
 }
 
 .animate-flip-single-next {
   transform-origin: left center;
-  transform-style: preserve-3d;
-  animation: flipSingleNext 880ms cubic-bezier(0.36, 0.66, 0.24, 1) forwards;
+  animation: flipSingleNext 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
 .animate-flip-single-prev {
   transform-origin: right center;
-  transform-style: preserve-3d;
-  animation: flipSinglePrev 880ms cubic-bezier(0.36, 0.66, 0.24, 1) forwards;
+  animation: flipSinglePrev 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
-/* 3D Book Flip (double-page spread: hinged on center spine, 0.9s) */
+/* 3D Book Flip (real-text DOM snapshot, double-page spread hinged at center spine) */
 @keyframes flipSpreadNext {
   0% {
     transform: rotateY(0deg);
-    opacity: 0.98;
-  }
-  55% {
-    opacity: 0.95;
-  }
-  86% {
-    opacity: 0.65;
   }
   100% {
     transform: rotateY(-180deg);
-    opacity: 0;
   }
 }
 
 @keyframes flipSpreadPrev {
   0% {
     transform: rotateY(0deg);
-    opacity: 0.98;
-  }
-  55% {
-    opacity: 0.95;
-  }
-  86% {
-    opacity: 0.65;
   }
   100% {
     transform: rotateY(180deg);
-    opacity: 0;
   }
 }
 
 .animate-flip-spread-next {
   transform-origin: left center;
-  transform-style: preserve-3d;
-  animation: flipSpreadNext 900ms cubic-bezier(0.36, 0.66, 0.24, 1) forwards;
+  animation: flipSpreadNext 480ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
 .animate-flip-spread-prev {
   transform-origin: right center;
-  transform-style: preserve-3d;
-  animation: flipSpreadPrev 900ms cubic-bezier(0.36, 0.66, 0.24, 1) forwards;
+  animation: flipSpreadPrev 480ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
 /* Underlying shadow fade as the lifted page reveals new content */
 @keyframes flipShadowFade {
   0% {
-    opacity: 0.34;
+    opacity: 0.32;
   }
   100% {
     opacity: 0;
@@ -184,5 +163,24 @@
 }
 
 .animate-flip-shadow {
-  animation: flipShadowFade 820ms ease-out forwards;
+  will-change: opacity;
+  animation: flipShadowFade 420ms ease-out forwards;
+}
+
+/* Dynamic shade darkening the front face as it lifts toward 90deg */
+@keyframes flipFrontShade {
+  0% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 0.28;
+  }
+  100% {
+    opacity: 0.4;
+  }
+}
+
+.animate-flip-front-shade {
+  will-change: opacity;
+  animation: flipFrontShade 440ms ease-in-out forwards;
 }
