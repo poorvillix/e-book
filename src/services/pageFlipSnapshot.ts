@@ -30,12 +30,17 @@ function rewriteRootSelectors(selector: string): string {
 function serializeRuleList(rules: CSSRuleList): string {
   const parts: string[] = [];
   for (const rule of Array.from(rules)) {
-    if (rule instanceof CSSStyleRule) {
-      parts.push(`${rewriteRootSelectors(rule.selectorText)} { ${rule.style.cssText} }`);
-    } else if (rule instanceof CSSMediaRule) {
-      parts.push(`@media ${rule.conditionText} { ${serializeRuleList(rule.cssRules)} }`);
-    } else if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule) {
-      parts.push(`@supports ${rule.conditionText} { ${serializeRuleList(rule.cssRules)} }`);
+    // Use numeric rule.type instead of `instanceof CSSStyleRule` because rules come from
+    // the iframe's Window realm, where `instanceof window.CSSStyleRule` is always false.
+    if (rule.type === 1) {
+      const sr = rule as CSSStyleRule;
+      parts.push(`${rewriteRootSelectors(sr.selectorText)} { ${sr.style.cssText} }`);
+    } else if (rule.type === 4) {
+      const mr = rule as CSSMediaRule;
+      parts.push(`@media ${mr.conditionText} { ${serializeRuleList(mr.cssRules)} }`);
+    } else if (rule.type === 12) {
+      const sup = rule as CSSSupportsRule;
+      parts.push(`@supports ${sup.conditionText} { ${serializeRuleList(sup.cssRules)} }`);
     } else {
       parts.push(rule.cssText);
     }
@@ -86,12 +91,19 @@ function findActiveIframe(viewerEl: HTMLElement): HTMLIFrameElement | null {
   for (let i = iframes.length - 1; i >= 0; i--) {
     const candidate = iframes[i];
     const rect = candidate.getBoundingClientRect();
+    const cs = window.getComputedStyle(candidate);
     const bodyLen = candidate.contentDocument?.body?.innerHTML?.length || 0;
-    if (rect.width > 0 && rect.height > 0 && bodyLen > 0) {
+    if (
+      cs.visibility !== 'hidden' &&
+      cs.display !== 'none' &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      bodyLen > 0
+    ) {
       return candidate;
     }
   }
-  return iframes[iframes.length - 1] || null;
+  return null;
 }
 
 /**
@@ -153,14 +165,39 @@ function captureVisiblePageCanvas(
     snapHtml.style.cssText = doc.documentElement.style.cssText;
     snapHtml.style.width = `${iframeRect.width}px`;
     snapHtml.style.height = `${iframeRect.height}px`;
+    snapHtml.style.overflow = 'visible';
     if (doc.documentElement.dir) snapHtml.dir = doc.documentElement.dir;
 
     const snapBody = document.createElement('div');
     snapBody.className = `snap-body ${doc.body.className || ''}`.trim();
     snapBody.style.cssText = doc.body.style.cssText;
+    // In an iframe, `overflow-y: hidden` on <body> propagates to the viewport instead of
+    // clipping horizontal CSS columns; on a <div>, it forces computed `overflow-x: auto`,
+    // clipping every column past page 1. Force `overflow: visible` here (clipBox clips it).
+    snapBody.style.overflow = 'visible';
     if (doc.body.dir) snapBody.dir = doc.body.dir;
 
-    const clonedBody = doc.body.cloneNode(true) as HTMLElement;
+    // Copy key computed typography/layout properties so column pagination matches
+    // the iframe even if inherited from a root/user-agent rule.
+    const iframeWin = doc.defaultView;
+    if (iframeWin) {
+      const bodyCs = iframeWin.getComputedStyle(doc.body);
+      const htmlCs = iframeWin.getComputedStyle(doc.documentElement);
+      snapHtml.style.fontSize = htmlCs.fontSize;
+      snapHtml.style.direction = htmlCs.direction;
+      snapHtml.style.writingMode = htmlCs.writingMode;
+      snapBody.style.fontFamily = bodyCs.fontFamily;
+      snapBody.style.fontSize = bodyCs.fontSize;
+      snapBody.style.lineHeight = bodyCs.lineHeight;
+      snapBody.style.color = bodyCs.color;
+      snapBody.style.backgroundColor = bodyCs.backgroundColor;
+      snapBody.style.writingMode = bodyCs.writingMode;
+      snapBody.style.direction = bodyCs.direction;
+      snapBody.style.letterSpacing = bodyCs.letterSpacing;
+      snapBody.style.textAlign = bodyCs.textAlign;
+    }
+
+    const clonedBody = document.importNode(doc.body, true) as HTMLElement;
     sanitizeClonedSubtree(clonedBody);
     while (clonedBody.firstChild) {
       snapBody.appendChild(clonedBody.firstChild);
@@ -199,7 +236,12 @@ function attachCleanup(leaf: HTMLElement, stage: HTMLElement, durationMs: number
     cleaned = true;
     stage.remove();
   };
-  leaf.addEventListener('animationend', cleanup, { once: true });
+  leaf.addEventListener(
+    'animationend',
+    (e) => {
+      if (e.target === leaf) cleanup();
+    }
+  );
   window.setTimeout(cleanup, durationMs + 180);
 }
 
