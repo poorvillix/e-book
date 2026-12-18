@@ -490,6 +490,7 @@ export function mountSpreadTurnStage(
   stage.className = 'book-stage pointer-events-none absolute inset-0 z-10';
 
   const isNext = visualDir === 'next';
+  const isDark = ctx.theme === 'dark';
 
   // Stationary half stays flat with the old page (left half for next, right half for prev).
   const stationaryHalf = document.createElement('div');
@@ -506,7 +507,7 @@ export function mountSpreadTurnStage(
   stationaryHalf.appendChild(oldStationary.canvas);
   stage.appendChild(stationaryHalf);
 
-  // Turning leaf starts flat at 0deg over the active half (right for next, left for prev).
+  // Turning leaf starts flat at 0deg with NO static boxShadow (prevents popping/inversion at 0/90/180deg).
   const leaf = document.createElement('div');
   leaf.className = 'flip-leaf';
   leaf.style.position = 'absolute';
@@ -516,9 +517,6 @@ export function mountSpreadTurnStage(
   leaf.style.left = isNext ? '50%' : '0';
   leaf.style.pointerEvents = 'none';
   leaf.style.zIndex = '3';
-  leaf.style.boxShadow = isNext
-    ? '14px 0 38px rgba(0,0,0,0.24), -2px 0 6px rgba(0,0,0,0.1)'
-    : '-14px 0 38px rgba(0,0,0,0.24), 2px 0 6px rgba(0,0,0,0.1)';
 
   const frontFace = document.createElement('div');
   frontFace.className = 'flip-face flip-face-front';
@@ -528,11 +526,16 @@ export function mountSpreadTurnStage(
   frontFace.appendChild(oldTurning.canvas);
 
   const frontShade = document.createElement('div');
-  frontShade.className = 'animate-flip-front-shade-out pointer-events-none absolute inset-0';
+  frontShade.className = 'animate-spread-front-shade pointer-events-none absolute inset-0';
+  frontShade.style.opacity = '0';
   frontShade.style.animationPlayState = 'paused';
-  frontShade.style.background = isNext
-    ? 'linear-gradient(to left, rgba(0,0,0,0.24), rgba(0,0,0,0.04) 35%, transparent)'
-    : 'linear-gradient(to right, rgba(0,0,0,0.24), rgba(0,0,0,0.04) 35%, transparent)';
+  frontShade.style.background = isDark
+    ? isNext
+      ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+    : isNext
+      ? 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)';
   frontShade.setAttribute('data-front-shade', 'true');
   frontFace.appendChild(frontShade);
 
@@ -548,8 +551,8 @@ export function mountSpreadTurnStage(
  * Step 2 of double-page spread 3D flip:
  * - Captures the NEW spread's opposite half (page 3 for next, page 2 for prev) and prints it
  *   onto the turning leaf's back face (rotated 180deg so it lands upright, not mirrored).
- * - Starts the 0 -> -180deg (next) or 0 -> +180deg (prev) 3D flip so all 4 visible faces
- *   display real text with zero blank paper back.
+ * - Starts the 0 -> -180deg (next) or 0 -> +180deg (prev) 3D flip with synchronized
+ *   bell-curve shadows (0 at start/end, soft peak at 90deg) so there is zero flicker.
  */
 export function animateSpreadTurnStage(
   handle: SpreadTurnHandle,
@@ -560,27 +563,29 @@ export function animateSpreadTurnStage(
   if (!mainEl || !viewerEl || !stage.isConnected) return false;
 
   const isNext = visualDir === 'next';
+  const isDark = theme === 'dark';
   const newBack = captureVisiblePageCanvas(mainEl, viewerEl, bgColor);
 
-  // Underlying shadow fading out on the revealed half & fading in on the covered half.
+  // Soft symmetric bell-curve shadow across both halves (0 -> peak at 90deg -> 0).
   const underShadowReveal = document.createElement('div');
-  underShadowReveal.className = 'animate-flip-shadow-out pointer-events-none absolute inset-y-0';
+  underShadowReveal.className = 'animate-spread-shadow-bell pointer-events-none absolute inset-y-0';
   underShadowReveal.style.width = '50%';
   underShadowReveal.style.left = isNext ? '50%' : '0';
   underShadowReveal.style.zIndex = '2';
+  const peakAlpha = isDark ? 0.28 : 0.14;
   underShadowReveal.style.background = isNext
-    ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)'
-    : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)';
+    ? `linear-gradient(to right, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`
+    : `linear-gradient(to left, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`;
   stage.insertBefore(underShadowReveal, leaf);
 
   const underShadowCover = document.createElement('div');
-  underShadowCover.className = 'animate-flip-shadow-in pointer-events-none absolute inset-y-0';
+  underShadowCover.className = 'animate-spread-shadow-bell pointer-events-none absolute inset-y-0';
   underShadowCover.style.width = '50%';
   underShadowCover.style.left = isNext ? '0' : '50%';
   underShadowCover.style.zIndex = '2';
   underShadowCover.style.background = isNext
-    ? 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)'
-    : 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.03) 55%, transparent)';
+    ? `linear-gradient(to left, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`
+    : `linear-gradient(to right, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`;
   stage.insertBefore(underShadowCover, leaf);
 
   // Back face holds the NEW opposite page (left half = page 3 for next; right half = page 2 for prev).
@@ -594,11 +599,14 @@ export function animateSpreadTurnStage(
         face.appendChild(newBack.canvas);
 
         const backShade = document.createElement('div');
-        backShade.className = 'animate-flip-front-shade-in pointer-events-none absolute inset-0';
-        backShade.style.animationDuration = '480ms';
-        backShade.style.background = isNext
-          ? 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 35%, transparent)'
-          : 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.04) 35%, transparent)';
+        backShade.className = 'animate-spread-back-shade pointer-events-none absolute inset-0';
+        backShade.style.background = isDark
+          ? isNext
+            ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+            : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+          : isNext
+            ? 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)'
+            : 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)';
         face.appendChild(backShade);
         return face;
       })()
@@ -608,7 +616,7 @@ export function animateSpreadTurnStage(
 
   const frontShade = leaf.querySelector('[data-front-shade="true"]') as HTMLElement | null;
   if (frontShade) {
-    frontShade.style.animationDuration = '480ms';
+    frontShade.style.opacity = '';
     frontShade.style.animationPlayState = 'running';
   }
 

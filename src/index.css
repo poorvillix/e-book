@@ -206,18 +206,79 @@
 
 .animate-flip-spread-next {
   transform-origin: left center;
-  animation: flipSpreadNext 480ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipSpreadNext 480ms ease-in-out forwards;
 }
 
 .animate-flip-spread-prev {
   transform-origin: right center;
-  animation: flipSpreadPrev 480ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipSpreadPrev 480ms ease-in-out forwards;
 }
 
-/* Underlying shadow fade (lifting a page off vs. landing a page back down) */
+/* Spread flip shadows: strictly 0 at start (0deg) and end (180deg), peaking smoothly at 90deg (50%) */
+@keyframes spreadShadowBell {
+  0% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes spreadFrontShade {
+  0% {
+    opacity: 0;
+  }
+  48% {
+    opacity: 1;
+  }
+  52% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes spreadBackShade {
+  0% {
+    opacity: 0;
+  }
+  48% {
+    opacity: 0;
+  }
+  52% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-spread-shadow-bell {
+  will-change: opacity;
+  animation: spreadShadowBell 480ms ease-in-out forwards;
+}
+
+.animate-spread-front-shade {
+  will-change: opacity;
+  animation: spreadFrontShade 480ms ease-in-out forwards;
+}
+
+.animate-spread-back-shade {
+  will-change: opacity;
+  animation: spreadBackShade 480ms ease-in-out forwards;
+}
+
+/* Single-page underlying shadow fade (bell curve: 0 -> peak -> 0) */
 @keyframes flipShadowFadeOut {
   0% {
-    opacity: 0.26;
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.2;
   }
   100% {
     opacity: 0;
@@ -228,8 +289,11 @@
   0% {
     opacity: 0;
   }
+  75% {
+    opacity: 0.2;
+  }
   100% {
-    opacity: 0.24;
+    opacity: 0;
   }
 }
 
@@ -243,25 +307,25 @@
   animation: flipShadowFadeIn 380ms ease-in forwards;
 }
 
-/* Dynamic shade on the turning front face */
+/* Single-page dynamic shade on the turning front face */
 @keyframes flipFrontShadeOut {
   0% {
     opacity: 0;
   }
-  60% {
-    opacity: 0.18;
+  65% {
+    opacity: 0.16;
   }
   100% {
-    opacity: 0.28;
+    opacity: 0.24;
   }
 }
 
 @keyframes flipFrontShadeIn {
   0% {
-    opacity: 0.26;
+    opacity: 0.22;
   }
   45% {
-    opacity: 0.14;
+    opacity: 0.12;
   }
   100% {
     opacity: 0;

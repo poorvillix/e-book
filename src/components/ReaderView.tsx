@@ -1100,11 +1100,11 @@ export function ReaderView({
           } ${animClass}`}
         />
 
-        {/* Subtle center spine crease shadow in double-page spread mode */}
+        {/* Subtle center spine crease shadow in double-page spread mode (stays above flip overlay) */}
         {isSpread && ready && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-1/2 z-[5] w-12 -translate-x-1/2"
+            className="pointer-events-none absolute inset-y-0 left-1/2 z-[12] w-12 -translate-x-1/2"
             style={{
               background:
                 settings.theme === 'dark'
