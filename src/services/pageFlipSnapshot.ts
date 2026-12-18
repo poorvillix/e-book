@@ -45,7 +45,7 @@ function serializeRuleList(rules: CSSRuleList): string {
 
 function collectShadowStyles(doc: Document): string {
   const parts: string[] = [
-    ':host { display: block; contain: layout style; pointer-events: none; }',
+    ':host { display: block; pointer-events: none; }',
     '.snap-html { display: block; margin: 0; padding: 0; box-sizing: border-box; }',
     '.snap-body { display: block; box-sizing: border-box; }',
   ];
@@ -81,6 +81,19 @@ interface CapturedPageCanvas {
   canvas: HTMLDivElement;
 }
 
+function findActiveIframe(viewerEl: HTMLElement): HTMLIFrameElement | null {
+  const iframes = Array.from(viewerEl.querySelectorAll('iframe')) as HTMLIFrameElement[];
+  for (let i = iframes.length - 1; i >= 0; i--) {
+    const candidate = iframes[i];
+    const rect = candidate.getBoundingClientRect();
+    const bodyLen = candidate.contentDocument?.body?.innerHTML?.length || 0;
+    if (rect.width > 0 && rect.height > 0 && bodyLen > 0) {
+      return candidate;
+    }
+  }
+  return iframes[iframes.length - 1] || null;
+}
+
 /**
  * Captures the currently visible epub.js page into a Shadow DOM div matching <main> 1:1.
  * Uses Shadow DOM (no <iframe>) to avoid sandboxed about:blank console warnings and
@@ -92,7 +105,7 @@ function captureVisiblePageCanvas(
   bgColor: string
 ): CapturedPageCanvas | null {
   const container = viewerEl.querySelector('.epub-container') as HTMLElement | null;
-  const iframe = viewerEl.querySelector('iframe') as HTMLIFrameElement | null;
+  const iframe = findActiveIframe(viewerEl);
   const doc = iframe?.contentDocument;
   if (!container || !iframe || !doc?.documentElement || !doc?.body) return null;
 
@@ -215,7 +228,7 @@ export function launchTurnOutSnapshot(
 
   const stage = document.createElement('div');
   stage.setAttribute('aria-hidden', 'true');
-  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden';
+  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10';
 
   const isSpreadFlip = effect === 'flip' && isSpread;
   const spineLeft = isSpreadFlip
@@ -258,7 +271,9 @@ export function launchTurnOutSnapshot(
     : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
 
   const frontFace = document.createElement('div');
-  frontFace.className = effect === 'flip' ? 'flip-face' : 'absolute inset-0 overflow-hidden';
+  frontFace.className = isSpreadFlip
+    ? 'flip-face flip-face-front'
+    : 'absolute inset-0 overflow-hidden';
   frontFace.style.backgroundColor = bgColor;
   frontFace.appendChild(captured.canvas);
 
@@ -272,7 +287,7 @@ export function launchTurnOutSnapshot(
   }
 
   leaf.appendChild(frontFace);
-  if (effect === 'flip') {
+  if (isSpreadFlip) {
     leaf.appendChild(createPaperBackFace(theme, towardLeft));
   }
 
@@ -284,11 +299,11 @@ export function launchTurnOutSnapshot(
   } else if (isSpreadFlip) {
     leaf.className = `flip-leaf ${visualDir === 'next' ? 'animate-flip-spread-next' : 'animate-flip-spread-prev'}`;
   } else {
-    leaf.className = `flip-leaf ${spineLeft ? 'animate-flip-out-left' : 'animate-flip-out-right'}`;
+    leaf.className = spineLeft ? 'animate-flip-out-left' : 'animate-flip-out-right';
   }
   void leaf.offsetWidth;
 
-  const durationMs = effect === 'cover' ? 320 : isSpreadFlip ? 480 : 420;
+  const durationMs = effect === 'cover' ? 320 : isSpreadFlip ? 480 : 380;
   attachCleanup(leaf, stage, durationMs);
   return true;
 }
@@ -309,7 +324,7 @@ export function mountStaticOldPageStage(ctx: SnapshotContext): HTMLDivElement | 
 
   const stage = document.createElement('div');
   stage.setAttribute('aria-hidden', 'true');
-  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden';
+  stage.className = 'book-stage pointer-events-none absolute inset-0 z-10';
 
   const base = document.createElement('div');
   base.className = 'absolute inset-0 overflow-hidden';
@@ -360,7 +375,7 @@ export function animateNewPageInOverStage(
     : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
 
   const frontFace = document.createElement('div');
-  frontFace.className = effect === 'flip' ? 'flip-face' : 'absolute inset-0 overflow-hidden';
+  frontFace.className = 'absolute inset-0 overflow-hidden';
   frontFace.style.backgroundColor = bgColor;
   frontFace.appendChild(captured.canvas);
 
@@ -374,20 +389,16 @@ export function animateNewPageInOverStage(
   }
 
   leaf.appendChild(frontFace);
-  if (effect === 'flip') {
-    leaf.appendChild(createPaperBackFace(theme, spineLeft));
-  }
-
   stage.appendChild(leaf);
 
   if (effect === 'cover') {
     leaf.className = spineLeft ? 'animate-cover-in-left' : 'animate-cover-in-right';
   } else {
-    leaf.className = `flip-leaf ${spineLeft ? 'animate-flip-in-left' : 'animate-flip-in-right'}`;
+    leaf.className = spineLeft ? 'animate-flip-in-left' : 'animate-flip-in-right';
   }
   void leaf.offsetWidth;
 
-  const durationMs = effect === 'cover' ? 320 : 420;
+  const durationMs = effect === 'cover' ? 320 : 380;
   attachCleanup(leaf, stage, durationMs);
   return true;
 }

@@ -346,7 +346,9 @@ export function ReaderView({
           return;
         }
 
-        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+        );
         window.clearTimeout(safetyTimer);
 
         const afterScrollLeft =

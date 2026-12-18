@@ -119,23 +119,27 @@
   -webkit-backface-visibility: hidden;
 }
 
+.flip-face-front {
+  transform: translateZ(1px);
+}
+
 .flip-face-back {
   transform: rotateY(180deg);
 }
 
-/* Single-page: left spine (horizontal book) */
+/* Single-page: left spine (horizontal book, 0 <-> -88deg keeps front face visible from frame 1) */
 @keyframes flipOutLeft {
   0% {
     transform: rotateY(0deg);
   }
   100% {
-    transform: rotateY(-108deg);
+    transform: rotateY(-88deg);
   }
 }
 
 @keyframes flipInFromLeft {
   0% {
-    transform: rotateY(-108deg);
+    transform: rotateY(-88deg);
   }
   100% {
     transform: rotateY(0deg);
@@ -148,13 +152,13 @@
     transform: rotateY(0deg);
   }
   100% {
-    transform: rotateY(108deg);
+    transform: rotateY(88deg);
   }
 }
 
 @keyframes flipInFromRight {
   0% {
-    transform: rotateY(108deg);
+    transform: rotateY(88deg);
   }
   100% {
     transform: rotateY(0deg);
@@ -163,22 +167,22 @@
 
 .animate-flip-out-left {
   transform-origin: left center;
-  animation: flipOutLeft 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipOutLeft 380ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
 .animate-flip-in-left {
   transform-origin: left center;
-  animation: flipInFromLeft 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+  animation: flipInFromLeft 380ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
 }
 
 .animate-flip-out-right {
   transform-origin: right center;
-  animation: flipOutRight 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipOutRight 380ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
 }
 
 .animate-flip-in-right {
   transform-origin: right center;
-  animation: flipInFromRight 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+  animation: flipInFromRight 380ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
 }
 
 /* Double-page spread: hinged at center spine */
@@ -213,7 +217,7 @@
 /* Underlying shadow fade (lifting a page off vs. landing a page back down) */
 @keyframes flipShadowFadeOut {
   0% {
-    opacity: 0.32;
+    opacity: 0.26;
   }
   100% {
     opacity: 0;
@@ -225,18 +229,18 @@
     opacity: 0;
   }
   100% {
-    opacity: 0.3;
+    opacity: 0.24;
   }
 }
 
 .animate-flip-shadow-out {
   will-change: opacity;
-  animation: flipShadowFadeOut 420ms ease-out forwards;
+  animation: flipShadowFadeOut 380ms ease-out forwards;
 }
 
 .animate-flip-shadow-in {
   will-change: opacity;
-  animation: flipShadowFadeIn 420ms ease-in forwards;
+  animation: flipShadowFadeIn 380ms ease-in forwards;
 }
 
 /* Dynamic shade on the turning front face */
@@ -244,20 +248,20 @@
   0% {
     opacity: 0;
   }
-  50% {
-    opacity: 0.28;
+  60% {
+    opacity: 0.18;
   }
   100% {
-    opacity: 0.4;
+    opacity: 0.28;
   }
 }
 
 @keyframes flipFrontShadeIn {
   0% {
-    opacity: 0.4;
+    opacity: 0.26;
   }
-  50% {
-    opacity: 0.24;
+  45% {
+    opacity: 0.14;
   }
   100% {
     opacity: 0;
@@ -266,10 +270,10 @@
 
 .animate-flip-front-shade-out {
   will-change: opacity;
-  animation: flipFrontShadeOut 420ms ease-in-out forwards;
+  animation: flipFrontShadeOut 380ms ease-in-out forwards;
 }
 
 .animate-flip-front-shade-in {
   will-change: opacity;
-  animation: flipFrontShadeIn 420ms ease-in-out forwards;
+  animation: flipFrontShadeIn 380ms ease-in-out forwards;
 }
