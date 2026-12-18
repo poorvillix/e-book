@@ -21,6 +21,7 @@ import {
   ReaderSettings,
   ReaderTheme,
   ReadingProgress,
+  SpreadMode,
   WritingMode,
 } from '../types';
 import { updateCachedBookMeta } from '../services/bookCache';
@@ -96,6 +97,51 @@ function findChapterTitle(toc: NavItem[], href?: string): string {
   return '';
 }
 
+function buildThemeRules(s: ReaderSettings) {
+  const t = THEME_STYLES[s.theme];
+  const fontStack =
+    s.fontFamily === 'serif'
+      ? '"Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif'
+      : '"Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif';
+  const isVertical = s.writingMode === 'vertical';
+  const isScrolled = s.flowMode === 'scrolled';
+
+  return {
+    'html, body': {
+      background: `${t.bg} !important`,
+      color: `${t.text} !important`,
+      'font-family': `${fontStack} !important`,
+      'font-size': `${s.fontSize}px !important`,
+      'line-height': `${s.lineHeight} !important`,
+      'writing-mode': isVertical ? 'vertical-rl !important' : 'horizontal-tb !important',
+      '-webkit-writing-mode': isVertical ? 'vertical-rl !important' : 'horizontal-tb !important',
+      'text-align': isVertical ? 'start' : 'justify',
+      'box-sizing': 'border-box !important',
+      ...(isScrolled
+        ? {
+            'padding-top': '18px !important',
+            'padding-bottom': '28px !important',
+            'max-width': '760px !important',
+            margin: '0 auto !important',
+          }
+        : {}),
+    },
+    'p, div, span, li': {
+      color: `${t.text} !important`,
+      'font-family': `${fontStack} !important`,
+      'line-height': `${s.lineHeight} !important`,
+    },
+    a: {
+      color: s.theme === 'dark' ? '#fbbf24 !important' : '#b45309 !important',
+    },
+    img: {
+      'max-width': '100% !important',
+      'max-height': '85vh !important',
+      height: 'auto !important',
+    },
+  };
+}
+
 export function ReaderView({
   bookRecord,
   initialProgress,
@@ -118,9 +164,11 @@ export function ReaderView({
     chapterTitle: string;
   } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const animTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
   const flowModeRef = useRef<FlowMode>(settings.flowMode);
+  const settingsRef = useRef<ReaderSettings>(settings);
 
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -128,10 +176,13 @@ export function ReaderView({
   const [chapterTitle, setChapterTitle] = useState(initialProgress?.chapterTitle || '');
   const [percentage, setPercentage] = useState(initialProgress?.percentage || 0);
   const [locationsReady, setLocationsReady] = useState(Boolean(bookRecord.locationsJson));
-  const [showChrome, setShowChrome] = useState(true);
+  // Default hidden for immersive full-screen reading; tap center to toggle.
+  const [showChrome, setShowChrome] = useState(false);
+  const [showHint, setShowHint] = useState(true);
   const [drawerTab, setDrawerTab] = useState<'toc' | 'bookmarks' | null>(null);
   const [showTypography, setShowTypography] = useState(false);
   const [savingBookmark, setSavingBookmark] = useState(false);
+  const [turnAnim, setTurnAnim] = useState<'next' | 'prev' | null>(null);
 
   const displayTitle = bookRecord.title || stripEpubExtension(bookRecord.name);
   const themeStyle = THEME_STYLES[settings.theme];
@@ -139,6 +190,14 @@ export function ReaderView({
 
   writingModeRef.current = settings.writingMode;
   flowModeRef.current = settings.flowMode;
+  settingsRef.current = settings;
+
+  // Auto-hide the brief onboarding hint shortly after the book becomes ready.
+  useEffect(() => {
+    if (!ready || !showHint) return;
+    const tid = window.setTimeout(() => setShowHint(false), 2800);
+    return () => window.clearTimeout(tid);
+  }, [ready, showHint]);
 
   const flushProgress = useCallback(() => {
     if (saveTimerRef.current !== null) {
@@ -171,63 +230,70 @@ export function ReaderView({
     [flushProgress]
   );
 
-  const applyThemeAndTypography = useCallback(
-    (rendition: Rendition, s: ReaderSettings) => {
-      const t = THEME_STYLES[s.theme];
-      const fontStack =
-        s.fontFamily === 'serif'
-          ? '"Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif'
-          : '"Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif';
+  const safeApplyTheme = useCallback((rendition: Rendition | null, s: ReaderSettings) => {
+    if (!rendition) return;
+    try {
+      // Guard against epub.js throwing replaceCss when a view/contents isn't mounted yet.
+      const views = (rendition as unknown as { manager?: { views?: { _views?: Array<{ contents?: unknown }> } } })
+        .manager?.views?._views;
+      if (Array.isArray(views) && views.some((v) => !v?.contents)) return;
+      rendition.themes.default(buildThemeRules(s));
+    } catch {
+      // Will be re-applied when the next view finishes rendering.
+    }
+  }, []);
 
-      const isVertical = s.writingMode === 'vertical';
-
-      rendition.themes.default({
-        'html, body': {
-          background: `${t.bg} !important`,
-          color: `${t.text} !important`,
-          'font-family': `${fontStack} !important`,
-          'font-size': `${s.fontSize}px !important`,
-          'line-height': `${s.lineHeight} !important`,
-          'writing-mode': isVertical ? 'vertical-rl !important' : 'horizontal-tb !important',
-          '-webkit-writing-mode': isVertical ? 'vertical-rl !important' : 'horizontal-tb !important',
-          'text-align': isVertical ? 'start' : 'justify',
-        },
-        'p, div, span, li': {
-          color: `${t.text} !important`,
-          'font-family': `${fontStack} !important`,
-          'line-height': `${s.lineHeight} !important`,
-        },
-        a: {
-          color: s.theme === 'dark' ? '#fbbf24 !important' : '#b45309 !important',
-        },
-        img: {
-          'max-width': '100% !important',
-          'max-height': '85vh !important',
-          height: 'auto !important',
-        },
-      });
-    },
-    []
-  );
+  const triggerTurnAnim = useCallback((dir: 'next' | 'prev') => {
+    if (animTimerRef.current !== null) {
+      window.clearTimeout(animTimerRef.current);
+    }
+    setTurnAnim(null);
+    window.requestAnimationFrame(() => {
+      setTurnAnim(dir);
+      animTimerRef.current = window.setTimeout(() => setTurnAnim(null), 210);
+    });
+  }, []);
 
   const goPrev = useCallback(() => {
     const r = renditionRef.current;
     if (!r) return;
+    setShowChrome(false);
+    setShowTypography(false);
+    setShowHint(false);
+    if (flowModeRef.current === 'paginated') triggerTurnAnim('prev');
     if (writingModeRef.current === 'vertical') {
       r.next();
     } else {
       r.prev();
     }
-  }, []);
+  }, [triggerTurnAnim]);
 
   const goNext = useCallback(() => {
     const r = renditionRef.current;
     if (!r) return;
+    setShowChrome(false);
+    setShowTypography(false);
+    setShowHint(false);
+    if (flowModeRef.current === 'paginated') triggerTurnAnim('next');
     if (writingModeRef.current === 'vertical') {
       r.prev();
     } else {
       r.next();
     }
+  }, [triggerTurnAnim]);
+
+  const goPrevChapter = useCallback(() => {
+    const r = renditionRef.current;
+    if (!r) return;
+    setShowTypography(false);
+    r.prev();
+  }, []);
+
+  const goNextChapter = useCallback(() => {
+    const r = renditionRef.current;
+    if (!r) return;
+    setShowTypography(false);
+    r.next();
   }, []);
 
   // Initialize EPUB book and rendition when book or layout mode changes.
@@ -244,17 +310,26 @@ export function ReaderView({
     bookRef.current = book;
 
     const isScrolled = settings.flowMode === 'scrolled';
+    // Use 'default' manager for both modes to avoid epub.js 0.3.93's continuous-manager
+    // passive touchmove preventDefault warnings while keeping native scrolling in scrolled mode.
     const rendition = book.renderTo(container, {
       width: '100%',
       height: '100%',
       flow: isScrolled ? 'scrolled-doc' : 'paginated',
-      manager: isScrolled ? 'continuous' : 'default',
-      spread: isScrolled ? 'none' : 'auto',
+      manager: 'default',
+      spread: isScrolled ? 'none' : settings.spreadMode || 'auto',
       allowScriptedContent: false,
     });
     renditionRef.current = rendition;
 
-    applyThemeAndTypography(rendition, settings);
+    // Register initial theme via hook so each rendered chapter gets styled safely once mounted.
+    rendition.themes.default(buildThemeRules(settingsRef.current));
+
+    rendition.on('rendered', () => {
+      if (!cancelled) {
+        safeApplyTheme(rendition, settingsRef.current);
+      }
+    });
 
     book.ready
       .then(async () => {
@@ -276,7 +351,10 @@ export function ReaderView({
 
         const startTarget = currentCfiRef.current || undefined;
         await rendition.display(startTarget);
-        if (!cancelled) setReady(true);
+        if (!cancelled) {
+          setReady(true);
+          safeApplyTheme(rendition, settingsRef.current);
+        }
 
         if (!bookRecord.locationsJson && !cancelled) {
           book.locations
@@ -300,27 +378,37 @@ export function ReaderView({
         }
       });
 
-    rendition.on('relocated', (location: { start?: { cfi?: string; href?: string; percentage?: number } }) => {
-      const cfi = location?.start?.cfi || '';
-      if (!cfi) return;
-      currentCfiRef.current = cfi;
+    rendition.on(
+      'relocated',
+      (location: { start?: { cfi?: string; href?: string; percentage?: number } }) => {
+        const cfi = location?.start?.cfi || '';
+        if (!cfi) return;
+        currentCfiRef.current = cfi;
 
-      let pct = 0;
-      if (book.locations.length() > 0) {
-        const computed = book.locations.percentageFromCfi(cfi);
-        pct = Number.isFinite(computed) ? computed : 0;
-      } else if (typeof location?.start?.percentage === 'number') {
-        pct = location.start.percentage;
+        let pct = 0;
+        if (book.locations.length() > 0) {
+          const computed = book.locations.percentageFromCfi(cfi);
+          pct = Number.isFinite(computed) ? computed : 0;
+        } else if (typeof location?.start?.percentage === 'number') {
+          pct = location.start.percentage;
+        }
+        const ch = findChapterTitle(tocRef.current, location?.start?.href);
+        setPercentage(pct);
+        setChapterTitle(ch);
+        scheduleProgressSave(cfi, pct, ch);
       }
-      const ch = findChapterTitle(tocRef.current, location?.start?.href);
-      setPercentage(pct);
-      setChapterTitle(ch);
-      scheduleProgressSave(cfi, pct, ch);
-    });
+    );
 
     rendition.on('click', (e: MouseEvent) => {
-      const selection = window.getSelection();
+      // Allow clicking links inside the EPUB (e.g., internal TOC) without hijacking.
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('a[href]')) return;
+
+      const iframeWin = e.view as Window | null;
+      const selection = iframeWin?.getSelection?.() || window.getSelection();
       if (selection && selection.toString().length > 0) return;
+
+      setShowHint(false);
 
       if (flowModeRef.current === 'scrolled') {
         setShowChrome((prev) => !prev);
@@ -328,8 +416,13 @@ export function ReaderView({
         return;
       }
 
+      // Compute viewport-relative X accurately even when the epub.js iframe is wider or scrolled.
+      const iframe = iframeWin?.frameElement as HTMLElement | null;
+      const rect = iframe?.getBoundingClientRect();
+      const globalX = rect ? rect.left + e.clientX : e.clientX;
       const width = window.innerWidth || 1;
-      const ratio = e.clientX / width;
+      const ratio = globalX / width;
+
       if (ratio < 0.28) {
         goPrev();
       } else if (ratio > 0.72) {
@@ -357,7 +450,7 @@ export function ReaderView({
       const dx = e.changedTouches[0].screenX - touchStartRef.current.x;
       const dy = e.changedTouches[0].screenY - touchStartRef.current.y;
       touchStartRef.current = null;
-      if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.15) {
         if (dx > 0) goPrev();
         else goNext();
       }
@@ -377,6 +470,7 @@ export function ReaderView({
       } else if (e.key === 'Escape') {
         setDrawerTab(null);
         setShowTypography(false);
+        setShowChrome(false);
       }
     };
 
@@ -386,31 +480,34 @@ export function ReaderView({
     return () => {
       cancelled = true;
       window.removeEventListener('keydown', handleKey);
+      if (animTimerRef.current !== null) {
+        window.clearTimeout(animTimerRef.current);
+      }
       flushProgress();
       try {
         rendition.destroy();
       } catch {
-        // Ignore
+        // Ignore cleanup errors.
       }
       try {
         book.destroy();
       } catch {
-        // Ignore
+        // Ignore cleanup errors.
       }
       renditionRef.current = null;
       bookRef.current = null;
     };
-    // Re-init only when book ID or layout mode changes.
+    // Re-init only when book ID or structural layout mode changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookRecord.id, settings.flowMode, settings.writingMode]);
+  }, [bookRecord.id, settings.flowMode, settings.writingMode, settings.spreadMode]);
 
-  // Apply theme / font / spacing updates live without destroying rendition.
+  // Apply theme / font / spacing updates live only after rendition is mounted and ready.
   useEffect(() => {
-    if (renditionRef.current) {
-      applyThemeAndTypography(renditionRef.current, settings);
-    }
+    if (!ready || !renditionRef.current) return;
+    safeApplyTheme(renditionRef.current, settings);
   }, [
-    applyThemeAndTypography,
+    ready,
+    safeApplyTheme,
     settings,
     settings.theme,
     settings.fontSize,
@@ -432,6 +529,7 @@ export function ReaderView({
   const handleJumpHref = (href: string) => {
     renditionRef.current?.display(href);
     setDrawerTab(null);
+    setShowChrome(false);
   };
 
   const handleToggleBookmark = async () => {
@@ -484,15 +582,18 @@ export function ReaderView({
       );
     });
 
+  const animClass =
+    turnAnim === 'next' ? 'animate-page-next' : turnAnim === 'prev' ? 'animate-page-prev' : '';
+
   return (
     <div
       className="fixed inset-0 z-40 flex flex-col select-none transition-colors duration-200"
       style={{ backgroundColor: themeStyle.bg, color: themeStyle.text }}
     >
-      {/* Top toolbar */}
+      {/* Top toolbar (hidden by default; tap center to show) */}
       <header
         className={`absolute inset-x-0 top-0 z-20 flex h-14 items-center justify-between border-b px-3 backdrop-blur-md transition-transform duration-200 sm:px-5 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText} ${
-          showChrome ? 'translate-y-0' : '-translate-y-full'
+          showChrome ? 'translate-y-0' : 'pointer-events-none -translate-y-full'
         }`}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -509,9 +610,7 @@ export function ReaderView({
           </button>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold">{displayTitle}</h1>
-            {chapterTitle && (
-              <p className="truncate text-[11px] opacity-65">{chapterTitle}</p>
-            )}
+            {chapterTitle && <p className="truncate text-[11px] opacity-65">{chapterTitle}</p>}
           </div>
         </div>
 
@@ -558,7 +657,7 @@ export function ReaderView({
       {/* Typography popover */}
       {showTypography && showChrome && (
         <div
-          className={`absolute right-3 top-16 z-30 w-72 rounded-2xl border p-4 shadow-2xl backdrop-blur-md sm:right-5 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText}`}
+          className={`absolute right-3 top-16 z-30 max-h-[80vh] w-72 overflow-y-auto rounded-2xl border p-4 shadow-2xl backdrop-blur-md sm:right-5 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText}`}
         >
           <div className="space-y-4 text-xs">
             {/* Theme */}
@@ -691,6 +790,34 @@ export function ReaderView({
               </div>
             </div>
 
+            {/* Spread mode (only in paginated mode) */}
+            {settings.flowMode === 'paginated' && (
+              <div>
+                <p className="mb-1.5 font-medium opacity-70">版面</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'auto', label: '雙頁（自動）' },
+                      { id: 'none', label: '單頁' },
+                    ] as { id: SpreadMode; label: string }[]
+                  ).map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ spreadMode: sp.id })}
+                      className={`rounded-xl border py-1.5 font-medium ${
+                        (settings.spreadMode || 'auto') === sp.id
+                          ? 'border-amber-500 bg-amber-500/15'
+                          : 'border-current/15 hover:bg-black/5'
+                      }`}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Writing mode */}
             <div>
               <p className="mb-1.5 font-medium opacity-70">文字方向</p>
@@ -720,11 +847,13 @@ export function ReaderView({
         </div>
       )}
 
-      {/* Main reader viewport */}
+      {/* Main reader viewport with generous safe-area margins */}
       <main className="relative flex-1 overflow-hidden">
         <div
           ref={viewerRef}
-          className="h-full w-full px-2 py-4 sm:px-8 sm:py-6"
+          className={`h-full w-full px-3 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(24px,env(safe-area-inset-top))] sm:px-10 sm:py-8 ${
+            settings.flowMode === 'paginated' ? 'touch-pan-y' : ''
+          } ${animClass}`}
         />
 
         {!ready && !loadError && (
@@ -736,7 +865,10 @@ export function ReaderView({
 
         {loadError && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
-            <p role="alert" className="max-w-sm rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-700">
+            <p
+              role="alert"
+              className="max-w-sm rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-700"
+            >
               {loadError}
             </p>
             <button
@@ -749,13 +881,31 @@ export function ReaderView({
           </div>
         )}
 
+        {/* Brief onboarding hint when entering immersive reading */}
+        {ready && showHint && !showChrome && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center px-4">
+            <span className="rounded-full bg-black/65 px-4 py-1.5 text-xs text-white/95 shadow-lg backdrop-blur-md">
+              {settings.flowMode === 'paginated'
+                ? '點畫面中央顯示選單・左右點擊或滑動翻頁'
+                : '點畫面中央顯示選單與切換章節'}
+            </span>
+          </div>
+        )}
+
+        {/* Subtle bottom-right percentage indicator when chrome is hidden */}
+        {ready && !showChrome && !showHint && (
+          <div className="pointer-events-none absolute bottom-1.5 right-4 text-[10px] tabular-nums opacity-40">
+            {(percentage * 100).toFixed(1)}%
+          </div>
+        )}
+
         {/* Side desktop arrows for paginated mode */}
         {settings.flowMode === 'paginated' && ready && (
           <>
             <button
               type="button"
               onClick={goPrev}
-              className="absolute left-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-25 transition hover:bg-black/10 hover:opacity-100 md:block"
+              className="absolute left-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-20 transition hover:bg-black/10 hover:opacity-100 md:block"
               aria-label="上一頁"
             >
               <ChevronLeft className="h-6 w-6" />
@@ -763,7 +913,7 @@ export function ReaderView({
             <button
               type="button"
               onClick={goNext}
-              className="absolute right-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-25 transition hover:bg-black/10 hover:opacity-100 md:block"
+              className="absolute right-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-20 transition hover:bg-black/10 hover:opacity-100 md:block"
               aria-label="下一頁"
             >
               <ChevronRight className="h-6 w-6" />
@@ -772,40 +922,59 @@ export function ReaderView({
         )}
       </main>
 
-      {/* Bottom progress bar */}
+      {/* Bottom progress bar (hidden by default; tap center to show) */}
       <footer
         className={`absolute inset-x-0 bottom-0 z-20 border-t px-4 py-3 backdrop-blur-md transition-transform duration-200 sm:px-6 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText} ${
-          showChrome ? 'translate-y-0' : 'translate-y-full'
+          showChrome ? 'translate-y-0' : 'pointer-events-none translate-y-full'
         }`}
       >
-        <div className="mx-auto flex max-w-3xl items-center gap-3">
-          <span className="w-12 text-right text-xs font-medium tabular-nums opacity-75">
-            {(percentage * 100).toFixed(1)}%
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={1000}
-            value={Math.round(percentage * 1000)}
-            onChange={handleSliderChange}
-            disabled={!locationsReady}
-            aria-label="閱讀進度"
-            className="h-1.5 flex-1 cursor-pointer accent-amber-600 disabled:cursor-not-allowed disabled:opacity-40"
-          />
-          <span className="hidden max-w-[160px] truncate text-xs opacity-60 sm:inline">
-            {locationsReady ? chapterTitle || '閱讀中' : '計算頁數中...'}
-          </span>
+        <div className="mx-auto flex max-w-3xl flex-col gap-2">
+          <div className="flex items-center gap-3">
+            <span className="w-12 text-right text-xs font-medium tabular-nums opacity-75">
+              {(percentage * 100).toFixed(1)}%
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              value={Math.round(percentage * 1000)}
+              onChange={handleSliderChange}
+              disabled={!locationsReady}
+              aria-label="閱讀進度"
+              className="h-1.5 flex-1 cursor-pointer accent-amber-600 disabled:cursor-not-allowed disabled:opacity-40"
+            />
+            <span className="hidden max-w-[160px] truncate text-xs opacity-60 sm:inline">
+              {locationsReady ? chapterTitle || '閱讀中' : '計算頁數中...'}
+            </span>
+          </div>
+
+          {settings.flowMode === 'scrolled' && ready && (
+            <div className="flex items-center justify-between pt-0.5 text-xs">
+              <button
+                type="button"
+                onClick={goPrevChapter}
+                className="inline-flex items-center gap-1 rounded-lg border border-current/15 px-3 py-1 font-medium hover:bg-black/5"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                上一章
+              </button>
+              <button
+                type="button"
+                onClick={goNextChapter}
+                className="inline-flex items-center gap-1 rounded-lg border border-current/15 px-3 py-1 font-medium hover:bg-black/5"
+              >
+                下一章
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       </footer>
 
       {/* TOC & Bookmarks Drawer */}
       {drawerTab && (
         <div className="fixed inset-0 z-40 flex justify-end bg-black/40 backdrop-blur-xs">
-          <div
-            className="flex-1"
-            onClick={() => setDrawerTab(null)}
-            aria-hidden="true"
-          />
+          <div className="flex-1" onClick={() => setDrawerTab(null)} aria-hidden="true" />
           <aside
             className={`flex h-full w-80 max-w-[85vw] flex-col border-l shadow-2xl ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText}`}
           >

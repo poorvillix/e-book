@@ -12,3 +12,33 @@
 .font-serif-tc {
   font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
 }
+
+@keyframes pageTurnNext {
+  0% {
+    opacity: 0.35;
+    transform: translateX(18px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes pageTurnPrev {
+  0% {
+    opacity: 0.35;
+    transform: translateX(-18px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-page-next {
+  animation: pageTurnNext 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-page-prev {
+  animation: pageTurnPrev 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}

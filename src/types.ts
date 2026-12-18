@@ -2,6 +2,7 @@ export type ReaderTheme = 'light' | 'sepia' | 'dark';
 export type FontFamily = 'serif' | 'sans';
 export type FlowMode = 'paginated' | 'scrolled';
 export type WritingMode = 'horizontal' | 'vertical';
+export type SpreadMode = 'auto' | 'none';
 
 export interface UserProfile {
   name: string;
@@ -18,6 +19,7 @@ export interface ReaderSettings {
   fontFamily: FontFamily;
   flowMode: FlowMode;
   writingMode: WritingMode;
+  spreadMode: SpreadMode;
   updatedAt: number;
 }
 
@@ -30,6 +32,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   fontFamily: 'serif',
   flowMode: 'paginated',
   writingMode: 'horizontal',
+  spreadMode: 'auto',
   updatedAt: 0,
 };
 
