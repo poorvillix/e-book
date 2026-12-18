@@ -267,40 +267,48 @@ export function ReaderView({
     }
     turnKeyRef.current += 1;
     const key = turnKeyRef.current;
-    const duration = effect === 'flip' ? 460 : effect === 'cover' ? 300 : 220;
+    const duration = effect === 'flip' ? 940 : effect === 'cover' ? 550 : 390;
     setTurnState({ dir, key });
     animTimerRef.current = window.setTimeout(() => {
       setTurnState((prev) => (prev && prev.key === key ? null : prev));
     }, duration);
   }, []);
 
-  const goPrev = useCallback(() => {
-    const r = renditionRef.current;
-    if (!r) return;
-    setShowChrome(false);
-    setShowTypography(false);
-    setShowHint(false);
-    if (flowModeRef.current === 'paginated') triggerTurnAnim('prev');
-    if (writingModeRef.current === 'vertical') {
-      r.next();
-    } else {
-      r.prev();
-    }
-  }, [triggerTurnAnim]);
+  const performTurn = useCallback(
+    (visualDir: 'next' | 'prev') => {
+      const r = renditionRef.current;
+      if (!r) return;
+      setShowChrome(false);
+      setShowTypography(false);
+      setShowHint(false);
 
-  const goNext = useCallback(() => {
-    const r = renditionRef.current;
-    if (!r) return;
-    setShowChrome(false);
-    setShowTypography(false);
-    setShowHint(false);
-    if (flowModeRef.current === 'paginated') triggerTurnAnim('next');
-    if (writingModeRef.current === 'vertical') {
-      r.prev();
-    } else {
-      r.next();
-    }
-  }, [triggerTurnAnim]);
+      const isPaginated = flowModeRef.current === 'paginated';
+      const effect = settingsRef.current.pageTurnEffect || 'flip';
+      const goBack =
+        visualDir === 'prev'
+          ? writingModeRef.current !== 'vertical'
+          : writingModeRef.current === 'vertical';
+
+      if (isPaginated) triggerTurnAnim(visualDir);
+
+      const delay = isPaginated && (effect === 'flip' || effect === 'cover') ? 85 : 0;
+      const run = () => {
+        if (renditionRef.current !== r) return;
+        if (goBack) r.prev();
+        else r.next();
+      };
+
+      if (delay > 0) {
+        window.setTimeout(run, delay);
+      } else {
+        run();
+      }
+    },
+    [triggerTurnAnim]
+  );
+
+  const goPrev = useCallback(() => performTurn('prev'), [performTurn]);
+  const goNext = useCallback(() => performTurn('next'), [performTurn]);
 
   const goPrevChapter = useCallback(() => {
     const r = renditionRef.current;
@@ -328,6 +336,29 @@ export function ReaderView({
 
     const book = ePub(bookRecord.arrayBuffer.slice(0));
     bookRef.current = book;
+
+    // Strip embedded <script> tags from EPUB chapters before they enter the sandboxed
+    // srcdoc iframe so we stay secure (allowScriptedContent: false) without console noise.
+    const spineHooks = (
+      book.spine as unknown as {
+        hooks?: {
+          content?: { register: (fn: (doc: Document) => void) => void };
+          serialize?: { register: (fn: (output: string) => string) => void };
+        };
+      }
+    )?.hooks;
+    spineHooks?.content?.register((doc: Document) => {
+      try {
+        doc.querySelectorAll('script').forEach((el) => el.remove());
+      } catch {
+        // Ignore
+      }
+    });
+    spineHooks?.serialize?.register((output: string) =>
+      output
+        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+        .replace(/<script\b[^>]*\/>/gi, '')
+    );
 
     const isScrolled = settings.flowMode === 'scrolled';
     // Use 'default' manager for both modes to avoid epub.js 0.3.93's continuous-manager
