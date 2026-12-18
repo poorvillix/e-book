@@ -175,6 +175,14 @@ export function ReaderView({
   } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const animTimerRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  const scrubChangedRef = useRef(false);
+  const scrubValueRef = useRef<number | null>(null);
+  const scrubSeqRef = useRef(0);
+  const pendingScrubSeqRef = useRef(0);
+  const scrubDebounceRef = useRef<number | null>(null);
+  const scrubSettleRef = useRef<number | null>(null);
+  const scrubCleanupRef = useRef<(() => void) | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
   const flowModeRef = useRef<FlowMode>(settings.flowMode);
@@ -186,6 +194,8 @@ export function ReaderView({
   const [toc, setToc] = useState<NavItem[]>([]);
   const [chapterTitle, setChapterTitle] = useState(initialProgress?.chapterTitle || '');
   const [percentage, setPercentage] = useState(initialProgress?.percentage || 0);
+  const [scrubPercentage, setScrubPercentage] = useState<number | null>(null);
+  const [scrubChapter, setScrubChapter] = useState<string | null>(null);
   const [locationsReady, setLocationsReady] = useState(Boolean(bookRecord.locationsJson));
   // Default hidden for immersive full-screen reading; tap center to toggle.
   const [showChrome, setShowChrome] = useState(false);
@@ -604,7 +614,9 @@ export function ReaderView({
         const ch = findChapterTitle(tocRef.current, location?.start?.href);
         setPercentage(pct);
         setChapterTitle(ch);
-        scheduleProgressSave(cfi, pct, ch);
+        if (!isScrubbingRef.current) {
+          scheduleProgressSave(cfi, pct, ch);
+        }
       }
     );
 
@@ -666,6 +678,10 @@ export function ReaderView({
     });
 
     const handleKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        return;
+      }
       if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         if (flowModeRef.current === 'paginated') {
           e.preventDefault();
@@ -692,6 +708,14 @@ export function ReaderView({
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
       }
+      if (scrubDebounceRef.current !== null) {
+        window.clearTimeout(scrubDebounceRef.current);
+      }
+      if (scrubSettleRef.current !== null) {
+        window.clearTimeout(scrubSettleRef.current);
+      }
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
       if (overlayHostRef.current) {
         overlayHostRef.current.innerHTML = '';
       }
@@ -727,14 +751,112 @@ export function ReaderView({
     settings.fontFamily,
   ]);
 
-  const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Number(e.target.value) / 1000;
-    setPercentage(val);
+  const commitSliderJump = useCallback((rawVal: number) => {
+    const val = Math.min(1, Math.max(0, rawVal));
+    if (scrubDebounceRef.current !== null) {
+      window.clearTimeout(scrubDebounceRef.current);
+      scrubDebounceRef.current = null;
+    }
+    if (scrubSettleRef.current !== null) {
+      window.clearTimeout(scrubSettleRef.current);
+      scrubSettleRef.current = null;
+    }
+
     const book = bookRef.current;
     const rendition = renditionRef.current;
-    if (book && rendition && book.locations.length() > 0) {
-      const cfi = book.locations.cfiFromPercentage(val);
-      if (cfi) rendition.display(cfi);
+    const cfi: unknown =
+      book && rendition && book.locations.length() > 0
+        ? book.locations.cfiFromPercentage(val)
+        : null;
+
+    if (!rendition || typeof cfi !== 'string' || !cfi) {
+      pendingScrubSeqRef.current = 0;
+      setScrubPercentage(null);
+      setScrubChapter(null);
+      return;
+    }
+
+    const seq = ++scrubSeqRef.current;
+    pendingScrubSeqRef.current = seq;
+    setScrubPercentage(val);
+
+    Promise.resolve(rendition.display(cfi))
+      .catch(() => {})
+      .finally(() => {
+        if (pendingScrubSeqRef.current !== seq) return;
+        // Let epub.js's queued reportedLocation emit `relocated` before releasing the thumb lock.
+        scrubSettleRef.current = window.setTimeout(() => {
+          if (pendingScrubSeqRef.current !== seq || isScrubbingRef.current) return;
+          pendingScrubSeqRef.current = 0;
+          setScrubPercentage(null);
+          setScrubChapter(null);
+        }, 120);
+      });
+  }, []);
+
+  const handleSliderPointerDown = () => {
+    if (!locationsReady) return;
+    isScrubbingRef.current = true;
+    scrubChangedRef.current = false;
+    if (scrubDebounceRef.current !== null) {
+      window.clearTimeout(scrubDebounceRef.current);
+      scrubDebounceRef.current = null;
+    }
+    if (scrubSettleRef.current !== null) {
+      window.clearTimeout(scrubSettleRef.current);
+      scrubSettleRef.current = null;
+    }
+    scrubCleanupRef.current?.();
+
+    const finishScrub = () => {
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
+      if (!isScrubbingRef.current) return;
+      isScrubbingRef.current = false;
+
+      if (scrubChangedRef.current && scrubValueRef.current !== null) {
+        commitSliderJump(scrubValueRef.current);
+      } else {
+        setScrubPercentage(null);
+        setScrubChapter(null);
+      }
+    };
+
+    window.addEventListener('pointerup', finishScrub, { once: true });
+    window.addEventListener('pointercancel', finishScrub, { once: true });
+    scrubCleanupRef.current = () => {
+      window.removeEventListener('pointerup', finishScrub);
+      window.removeEventListener('pointercancel', finishScrub);
+    };
+  };
+
+  const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = Math.min(1, Math.max(0, Number(e.target.value) / 1000));
+    scrubValueRef.current = val;
+    scrubChangedRef.current = true;
+    setScrubPercentage(val);
+
+    const book = bookRef.current;
+    if (book && book.locations.length() > 0) {
+      try {
+        const cfi: unknown = book.locations.cfiFromPercentage(val);
+        if (typeof cfi === 'string' && cfi) {
+          const item = book.spine.get(cfi);
+          setScrubChapter(findChapterTitle(tocRef.current, item?.href));
+        }
+      } catch {
+        // Keep previous preview title if spine lookup fails for an edge CFI.
+      }
+    }
+
+    // For keyboard or non-pointer changes, debounce the jump instead of waiting for pointerup.
+    if (!isScrubbingRef.current) {
+      if (scrubDebounceRef.current !== null) {
+        window.clearTimeout(scrubDebounceRef.current);
+      }
+      scrubDebounceRef.current = window.setTimeout(() => {
+        commitSliderJump(val);
+      }, 150);
     }
   };
 
@@ -1196,20 +1318,21 @@ export function ReaderView({
         <div className="mx-auto flex max-w-3xl flex-col gap-2">
           <div className="flex items-center gap-3">
             <span className="w-12 text-right text-xs font-medium tabular-nums opacity-75">
-              {(percentage * 100).toFixed(1)}%
+              {((scrubPercentage ?? percentage) * 100).toFixed(1)}%
             </span>
             <input
               type="range"
               min={0}
               max={1000}
-              value={Math.round(percentage * 1000)}
+              value={Math.round((scrubPercentage ?? percentage) * 1000)}
+              onPointerDown={handleSliderPointerDown}
               onChange={handleSliderChange}
               disabled={!locationsReady}
               aria-label="閱讀進度"
-              className="h-1.5 flex-1 cursor-pointer accent-amber-600 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-1.5 flex-1 cursor-pointer touch-none accent-amber-600 disabled:cursor-not-allowed disabled:opacity-40"
             />
             <span className="hidden max-w-[160px] truncate text-xs opacity-60 sm:inline">
-              {locationsReady ? chapterTitle || '閱讀中' : '計算頁數中...'}
+              {locationsReady ? (scrubChapter ?? chapterTitle) || '閱讀中' : '計算頁數中...'}
             </span>
           </div>
 
