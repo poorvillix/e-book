@@ -266,6 +266,19 @@ export function SettingsModal({
             )}
           </section>
         </div>
+
+        <div className="border-t border-stone-100 bg-stone-50/60 px-5 py-2.5 text-center text-[11px] tabular-nums text-stone-400">
+          版本 v{__APP_VERSION__} ({__BUILD_HASH__}) ·{' '}
+          {new Date(__BUILD_TIME__).toLocaleString('zh-TW', {
+            timeZone: 'Asia/Taipei',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          })}
+        </div>
       </div>
     </div>
   );
