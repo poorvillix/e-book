@@ -179,6 +179,7 @@ function buildThemeRules(s: ReaderSettings) {
       '-webkit-user-select': 'none !important',
       '-webkit-touch-callout': 'none !important',
       '-webkit-tap-highlight-color': 'transparent !important',
+      ...(!isScrolled ? { 'touch-action': 'none !important' } : {}),
       // Only constrain max-width for horizontal scrolling; vertical-rl scrolls horizontally.
       ...(isScrolled && !isVertical
         ? {
@@ -253,11 +254,15 @@ export function ReaderView({
     lockedAxis: 'x' | 'y' | null;
     dragHandle: InteractiveDragHandle | null;
     dragGoBack: boolean;
+    deferredNav: 'next' | 'prev' | null;
     backStage: HTMLDivElement | null;
     lastDx: number;
     ended: boolean;
     pendingCommit: boolean | null;
   } | null>(null);
+  const endDragRef = useRef<
+    ((screenX: number | null, screenY: number | null, isCancel: boolean) => void) | null
+  >(null);
   const lastTurnAtRef = useRef(0);
   const lastSwipeTurnAtRef = useRef(0);
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
@@ -627,6 +632,19 @@ export function ReaderView({
       if (!iframeDoc.documentElement.lang) {
         iframeDoc.documentElement.lang = 'zh-Hant';
       }
+      // epub.js does not include `touchcancel` in its DOM_EVENTS whitelist, so attach it
+      // directly on each chapter document to ensure interrupted drags never freeze on screen.
+      if (!iframeDoc.documentElement.hasAttribute('data-inkpage-touchcancel')) {
+        iframeDoc.documentElement.setAttribute('data-inkpage-touchcancel', 'true');
+        iframeDoc.addEventListener(
+          'touchcancel',
+          (ev: TouchEvent) => {
+            const t = ev.changedTouches?.[0];
+            endDragRef.current?.(t ? t.screenX : null, t ? t.screenY : null, true);
+          },
+          { passive: true }
+        );
+      }
       if (!iframeDoc.head.querySelector('link[data-inkpage-fonts="true"]')) {
         const link = iframeDoc.createElement('link');
         link.rel = 'stylesheet';
@@ -757,6 +775,29 @@ export function ReaderView({
       }
     });
 
+    const isCrossingChapter = (goBack: boolean): boolean => {
+      try {
+        const loc = rendition.currentLocation() as unknown as {
+          start?: { displayed?: { page?: number; total?: number } };
+          end?: { displayed?: { page?: number; total?: number } };
+        };
+        if (goBack) {
+          const startPage = loc?.start?.displayed?.page;
+          return typeof startPage === 'number' && startPage <= 1;
+        }
+        const endPage = loc?.end?.displayed?.page;
+        const endTotal = loc?.end?.displayed?.total;
+        return (
+          typeof endPage === 'number' &&
+          typeof endTotal === 'number' &&
+          endTotal > 0 &&
+          endPage >= endTotal
+        );
+      } catch {
+        return false;
+      }
+    };
+
     const beginDrag = (screenX: number, screenY: number) => {
       touchStartRef.current?.dragHandle?.destroy();
       touchStartRef.current?.backStage?.remove();
@@ -767,6 +808,7 @@ export function ReaderView({
         lockedAxis: null,
         dragHandle: null,
         dragGoBack: false,
+        deferredNav: null,
         backStage: null,
         lastDx: 0,
         ended: false,
@@ -799,6 +841,7 @@ export function ReaderView({
         const spreadNow = isSpreadRef.current;
         const goBack =
           visualDir === 'prev' ? writingMode !== 'vertical' : writingMode === 'vertical';
+        const crossingChapter = isCrossingChapter(goBack);
         const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
         const dragCtx = {
           mainEl: mainRef.current,
@@ -826,44 +869,56 @@ export function ReaderView({
             start.dragHandle = spreadDrag;
             start.dragGoBack = goBack;
 
-            Promise.resolve(goBack ? rendition.prev() : rendition.next())
-              .then(
-                () =>
-                  new Promise<void>((resolve) =>
-                    window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
-                  )
-              )
-              .then(() => {
-                if (!spreadDrag.stage.isConnected || renditionRef.current !== rendition) return;
-                const afterScrollLeft =
-                  (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)
-                    ?.scrollLeft ?? 0;
-                const didMove =
-                  currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
-                if (!didMove) {
+            // At a chapter boundary, defer epub.js navigation until pointer release so the
+            // active iframe isn't destroyed mid-touch (which would orphan touchend on mobile).
+            if (crossingChapter) {
+              start.deferredNav = goBack ? 'prev' : 'next';
+            } else {
+              Promise.resolve(goBack ? rendition.prev() : rendition.next())
+                .then(
+                  () =>
+                    new Promise<void>((resolve) =>
+                      window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+                    )
+                )
+                .then(() => {
+                  if (!spreadDrag.stage.isConnected || renditionRef.current !== rendition) return;
+                  const afterScrollLeft =
+                    (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)
+                      ?.scrollLeft ?? 0;
+                  const didMove =
+                    currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
+                  if (!didMove) {
+                    spreadDrag.destroy();
+                    if (start.dragHandle === spreadDrag) start.dragHandle = null;
+                    return;
+                  }
+                  spreadDrag.attachBackFace(dragCtx);
+                })
+                .catch(() => {
                   spreadDrag.destroy();
-                  if (start.dragHandle === spreadDrag) start.dragHandle = null;
-                  return;
-                }
-                spreadDrag.attachBackFace(dragCtx);
-              })
-              .catch(() => {
-                spreadDrag.destroy();
-              });
+                });
+            }
           }
-        } else if (!goBack) {
+        } else if (!goBack || crossingChapter) {
+          // Single-page forward drag, or chapter-boundary drag (defer nav until release so
+          // mobile touch events keep firing smoothly without destroying the chapter iframe).
           const handle = startInteractiveDragTurn(dragCtx, dx < 0, effect);
           if (handle) {
             setShowChrome(false);
             setShowTypography(false);
             setShowHint(false);
             start.dragHandle = handle;
-            start.dragGoBack = false;
-            rendition.next();
+            start.dragGoBack = goBack;
+            if (crossingChapter) {
+              start.deferredNav = goBack ? 'prev' : 'next';
+            } else {
+              rendition.next();
+            }
           }
         } else {
-          // Backward bidirectional drag: freeze old page, navigate prev underneath,
-          // then mount the previous page rotating/sliding/uncurling live with the pointer.
+          // Backward bidirectional drag within the same chapter: freeze old page, navigate prev
+          // underneath, then mount the previous page rotating/sliding/uncurling live with the pointer.
           const beforeCfi = currentCfiRef.current;
           const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
           const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
@@ -953,7 +1008,12 @@ export function ReaderView({
         const commit = !isCancel && (Math.abs(dx) > start.dragHandle.width * 0.2 || velocity > 0.35);
         lastSwipeTurnAtRef.current = Date.now();
         lastTurnAtRef.current = Date.now();
-        if (!commit) {
+        if (start.deferredNav) {
+          if (commit) {
+            if (start.deferredNav === 'prev') rendition.prev();
+            else rendition.next();
+          }
+        } else if (!commit) {
           if (start.dragGoBack) rendition.next();
           else rendition.prev();
         }
@@ -976,6 +1036,7 @@ export function ReaderView({
         else goNext();
       }
     };
+    endDragRef.current = endDrag;
 
     // Touch drag (mobile / tablet)
     rendition.on('touchstart', (e: TouchEvent) => {
@@ -992,10 +1053,15 @@ export function ReaderView({
       const t = e.changedTouches?.[0];
       endDrag(t ? t.screenX : null, t ? t.screenY : null, false);
     });
-    rendition.on('touchcancel', (e: TouchEvent) => {
-      const t = e.changedTouches?.[0];
-      endDrag(t ? t.screenX : null, t ? t.screenY : null, true);
-    });
+
+    // Cancel any active drag if the app loses focus or is interrupted by OS gestures
+    const handleInterruptedDrag = () => {
+      if (touchStartRef.current) {
+        endDrag(null, null, true);
+      }
+    };
+    window.addEventListener('blur', handleInterruptedDrag);
+    document.addEventListener('visibilitychange', handleInterruptedDrag);
 
     // Mouse drag (desktop — same direction semantics as touch)
     let mouseDragging = false;
@@ -1055,6 +1121,9 @@ export function ReaderView({
     return () => {
       cancelled = true;
       mouseDragging = false;
+      endDragRef.current = null;
+      window.removeEventListener('blur', handleInterruptedDrag);
+      document.removeEventListener('visibilitychange', handleInterruptedDrag);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('keydown', handleKey);
@@ -1636,7 +1705,7 @@ export function ReaderView({
         <div
           ref={viewerRef}
           className={`h-full w-full pb-[max(26px,env(safe-area-inset-bottom))] pt-[max(26px,env(safe-area-inset-top))] sm:py-8 ${VIEWER_MARGIN_CLASSES[marginSize]} ${
-            settings.flowMode === 'paginated' ? 'touch-pan-y' : ''
+            settings.flowMode === 'paginated' ? 'touch-none' : ''
           } ${animClass}`}
         />
 
