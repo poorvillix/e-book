@@ -343,13 +343,31 @@ export function ReaderView({
       latestProgressRef.current = { cfi, percentage: pct, chapterTitle: chTitle };
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
       }
-      saveTimerRef.current = window.setTimeout(() => {
-        flushProgress();
-      }, 1400);
+      // Write immediately to local IndexedDB (0ms delay); cloud upload is debounced in App.tsx.
+      flushProgress();
     },
     [flushProgress]
   );
+
+  // Flush latest progress immediately if the user locks the phone, switches apps, or closes the tab.
+  useEffect(() => {
+    const handlePageExit = () => {
+      flushProgress();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushProgress();
+      }
+    };
+    window.addEventListener('pagehide', handlePageExit);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', handlePageExit);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [flushProgress]);
 
   const safeApplyTheme = useCallback((rendition: Rendition | null, s: ReaderSettings) => {
     if (!rendition) return;

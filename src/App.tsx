@@ -105,6 +105,8 @@ export default function App() {
   syncStateRef.current = syncState;
 
   const uploadTimerRef = useRef<number | null>(null);
+  const dirtyCloudRef = useRef(false);
+  const lastRemotePullAtRef = useRef(0);
   const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [driveBooks, setDriveBooks] = useState<DriveBookFile[]>([]);
@@ -118,6 +120,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
 
   const [openingBook, setOpeningBook] = useState<CachedBookRecord | null>(null);
+  const openingBookRef = useRef<CachedBookRecord | null>(null);
+  openingBookRef.current = openingBook;
   const [downloading, setDownloading] = useState<{
     bookId: string;
     title: string;
@@ -153,37 +157,100 @@ export default function App() {
     }
   }, []);
 
-  const scheduleCloudUpload = useCallback((nextState: SyncState) => {
+  const uploadStateNow = useCallback(async (stateToUpload: SyncState) => {
     if (!hasValidAccessToken()) {
       setSyncStatus('offline');
       return;
     }
-    setSyncStatus('syncing');
-    if (uploadTimerRef.current !== null) {
-      window.clearTimeout(uploadTimerRef.current);
+    try {
+      await saveRemoteSyncState(stateToUpload);
+      dirtyCloudRef.current = false;
+      lastRemotePullAtRef.current = Date.now();
+      setSyncStatus('synced');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '同步進度失敗';
+      if (msg.includes('401') || msg.includes('Not authenticated')) {
+        setDriveConnected(false);
+        setSyncStatus('offline');
+        setDriveError('登入授權已過期，請重新登入以同步進度與書庫。');
+      } else {
+        setSyncStatus('error');
+        setDriveError(msg);
+      }
     }
-    uploadTimerRef.current = window.setTimeout(async () => {
-      uploadTimerRef.current = null;
+  }, []);
+
+  const scheduleCloudUpload = useCallback(
+    (nextState: SyncState) => {
+      dirtyCloudRef.current = true;
       if (!hasValidAccessToken()) {
         setSyncStatus('offline');
         return;
       }
+      setSyncStatus('syncing');
+      if (uploadTimerRef.current !== null) {
+        window.clearTimeout(uploadTimerRef.current);
+      }
+      uploadTimerRef.current = window.setTimeout(() => {
+        uploadTimerRef.current = null;
+        void uploadStateNow(nextState);
+      }, 800);
+    },
+    [uploadStateNow]
+  );
+
+  // Immediately flush pending cloud upload when hiding/closing tab or PWA, and lightly pull
+  // remote progress JSON (with 30s cooldown) when returning to the bookshelf from another device.
+  useEffect(() => {
+    const flushPendingUpload = () => {
+      if (!dirtyCloudRef.current || !hasValidAccessToken()) return;
+      if (uploadTimerRef.current !== null) {
+        window.clearTimeout(uploadTimerRef.current);
+        uploadTimerRef.current = null;
+      }
+      void uploadStateNow(syncStateRef.current);
+    };
+
+    const pullRemoteProgressOnReturn = async () => {
+      if (openingBookRef.current || !hasValidAccessToken()) return;
+      const now = Date.now();
+      if (now - lastRemotePullAtRef.current < 30_000) return;
+      lastRemotePullAtRef.current = now;
       try {
-        await saveRemoteSyncState(nextState);
+        const remote = await loadRemoteSyncState();
+        const { merged, localHadNewer } = mergeSyncStates(syncStateRef.current, remote);
+        setSyncState(merged);
+        syncStateRef.current = merged;
+        await saveLocalSyncState(merged, activeEmailRef.current);
+        if (localHadNewer || dirtyCloudRef.current) {
+          await saveRemoteSyncState(merged);
+          dirtyCloudRef.current = false;
+        }
         setSyncStatus('synced');
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '同步進度失敗';
+        const msg = err instanceof Error ? err.message : '';
         if (msg.includes('401') || msg.includes('Not authenticated')) {
           setDriveConnected(false);
           setSyncStatus('offline');
-          setDriveError('登入授權已過期，請重新登入以同步進度與書庫。');
-        } else {
-          setSyncStatus('error');
-          setDriveError(msg);
         }
       }
-    }, 1200);
-  }, []);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingUpload();
+      } else if (document.visibilityState === 'visible') {
+        void pullRemoteProgressOnReturn();
+      }
+    };
+
+    window.addEventListener('pagehide', flushPendingUpload);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingUpload);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [uploadStateNow]);
 
   const commitStateUpdate = useCallback(
     (updater: (prev: SyncState) => SyncState) => {
@@ -256,6 +323,8 @@ export default function App() {
       if (localHadNewer) {
         await saveRemoteSyncState(merged);
       }
+      dirtyCloudRef.current = false;
+      lastRemotePullAtRef.current = Date.now();
       setSyncStatus('synced');
 
       if (merged.settings.rootFolderId) {
