@@ -27,7 +27,7 @@ jobs:
       - name: Build
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
-          VITE_BASE: /novel/
+          VITE_BASE: /e-book/
         run: bun run build
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
