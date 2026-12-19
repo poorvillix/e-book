@@ -37,6 +37,7 @@ import {
   mountSpreadTurnStage,
   mountStaticOldPageStage,
   startInteractiveDragTurn,
+  startInteractiveSpreadFlipDrag,
 } from '../services/pageFlipSnapshot';
 
 interface ReaderViewProps {
@@ -740,31 +741,29 @@ export function ReaderView({
       }
     });
 
-    rendition.on('touchstart', (e: TouchEvent) => {
-      if (e.changedTouches?.length) {
-        touchStartRef.current?.dragHandle?.destroy();
-        touchStartRef.current?.backStage?.remove();
-        touchStartRef.current = {
-          x: e.changedTouches[0].screenX,
-          y: e.changedTouches[0].screenY,
-          time: Date.now(),
-          lockedAxis: null,
-          dragHandle: null,
-          dragGoBack: false,
-          backStage: null,
-          lastDx: 0,
-          ended: false,
-          pendingCommit: null,
-        };
-      }
-    });
+    const beginDrag = (screenX: number, screenY: number) => {
+      touchStartRef.current?.dragHandle?.destroy();
+      touchStartRef.current?.backStage?.remove();
+      touchStartRef.current = {
+        x: screenX,
+        y: screenY,
+        time: Date.now(),
+        lockedAxis: null,
+        dragHandle: null,
+        dragGoBack: false,
+        backStage: null,
+        lastDx: 0,
+        ended: false,
+        pendingCommit: null,
+      };
+    };
 
-    rendition.on('touchmove', (e: TouchEvent) => {
+    const moveDrag = (screenX: number, screenY: number, onLockedX?: () => void) => {
       const start = touchStartRef.current;
-      if (flowModeRef.current === 'scrolled' || !start || !e.changedTouches?.length) return;
+      if (flowModeRef.current === 'scrolled' || !start) return;
 
-      const dx = e.changedTouches[0].screenX - start.x;
-      const dy = e.changedTouches[0].screenY - start.y;
+      const dx = screenX - start.x;
+      const dy = screenY - start.y;
       start.lastDx = dx;
 
       if (!start.lockedAxis) {
@@ -772,6 +771,7 @@ export function ReaderView({
         start.lockedAxis = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y';
       }
       if (start.lockedAxis !== 'x') return;
+      onLockedX?.();
 
       const currentSettings = settingsRef.current;
       const effect = currentSettings.pageTurnEffect || 'flip';
@@ -780,6 +780,7 @@ export function ReaderView({
       if (!start.dragHandle && !start.backStage && Math.abs(dx) >= 12) {
         const visualDir: 'next' | 'prev' = dx < 0 ? 'next' : 'prev';
         const writingMode = writingModeRef.current;
+        const spreadNow = isSpreadRef.current;
         const goBack =
           visualDir === 'prev' ? writingMode !== 'vertical' : writingMode === 'vertical';
         const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
@@ -791,7 +792,45 @@ export function ReaderView({
           bgColor: t.bg,
         };
 
-        if (!goBack) {
+        // Double-page spread + 3D flip: rotate half-page leaf around center spine (0 -> ±180deg)
+        if (spreadNow && effect === 'flip') {
+          const beforeCfi = currentCfiRef.current;
+          const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
+          const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
+          const spreadDrag = startInteractiveSpreadFlipDrag(dragCtx, visualDir);
+          if (spreadDrag) {
+            setShowChrome(false);
+            setShowTypography(false);
+            setShowHint(false);
+            start.dragHandle = spreadDrag;
+            start.dragGoBack = goBack;
+
+            Promise.resolve(goBack ? rendition.prev() : rendition.next())
+              .then(
+                () =>
+                  new Promise<void>((resolve) =>
+                    window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+                  )
+              )
+              .then(() => {
+                if (!spreadDrag.stage.isConnected || renditionRef.current !== rendition) return;
+                const afterScrollLeft =
+                  (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)
+                    ?.scrollLeft ?? 0;
+                const didMove =
+                  currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
+                if (!didMove) {
+                  spreadDrag.destroy();
+                  if (start.dragHandle === spreadDrag) start.dragHandle = null;
+                  return;
+                }
+                spreadDrag.attachBackFace(dragCtx);
+              })
+              .catch(() => {
+                spreadDrag.destroy();
+              });
+          }
+        } else if (!goBack) {
           const handle = startInteractiveDragTurn(dragCtx, dx < 0, effect);
           if (handle) {
             setShowChrome(false);
@@ -803,7 +842,7 @@ export function ReaderView({
           }
         } else {
           // Backward bidirectional drag: freeze old page, navigate prev underneath,
-          // then mount the previous page sliding/uncurling live with the finger.
+          // then mount the previous page rotating/sliding/uncurling live with the pointer.
           const beforeCfi = currentCfiRef.current;
           const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
           const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
@@ -872,9 +911,9 @@ export function ReaderView({
       if (start.dragHandle) {
         start.dragHandle.update(dx);
       }
-    });
+    };
 
-    const finalizeTouch = (e: TouchEvent, isCancel: boolean) => {
+    const endDrag = (screenX: number | null, screenY: number | null, isCancel: boolean) => {
       const start = touchStartRef.current;
       touchStartRef.current = null;
       if (flowModeRef.current === 'scrolled' || !start) {
@@ -884,9 +923,8 @@ export function ReaderView({
       }
 
       start.ended = true;
-      const touch = e.changedTouches?.[0];
-      const dx = touch ? touch.screenX - start.x : start.lastDx;
-      const dy = touch ? touch.screenY - start.y : 0;
+      const dx = screenX !== null ? screenX - start.x : start.lastDx;
+      const dy = screenY !== null ? screenY - start.y : 0;
       const elapsed = Math.max(1, Date.now() - start.time);
       const velocity = Math.abs(dx) / elapsed;
 
@@ -918,8 +956,55 @@ export function ReaderView({
       }
     };
 
-    rendition.on('touchend', (e: TouchEvent) => finalizeTouch(e, false));
-    rendition.on('touchcancel', (e: TouchEvent) => finalizeTouch(e, true));
+    // Touch drag (mobile / tablet)
+    rendition.on('touchstart', (e: TouchEvent) => {
+      if (e.changedTouches?.length) {
+        beginDrag(e.changedTouches[0].screenX, e.changedTouches[0].screenY);
+      }
+    });
+    rendition.on('touchmove', (e: TouchEvent) => {
+      if (e.changedTouches?.length) {
+        moveDrag(e.changedTouches[0].screenX, e.changedTouches[0].screenY);
+      }
+    });
+    rendition.on('touchend', (e: TouchEvent) => {
+      const t = e.changedTouches?.[0];
+      endDrag(t ? t.screenX : null, t ? t.screenY : null, false);
+    });
+    rendition.on('touchcancel', (e: TouchEvent) => {
+      const t = e.changedTouches?.[0];
+      endDrag(t ? t.screenX : null, t ? t.screenY : null, true);
+    });
+
+    // Mouse drag (desktop — same direction semantics as touch)
+    let mouseDragging = false;
+    rendition.on('mousedown', (e: MouseEvent) => {
+      if (e.button !== 0 || flowModeRef.current === 'scrolled') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('a[href]')) return;
+      mouseDragging = true;
+      beginDrag(e.screenX, e.screenY);
+    });
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!mouseDragging) return;
+      if (e.buttons === 0) {
+        mouseDragging = false;
+        endDrag(e.screenX, e.screenY, false);
+        return;
+      }
+      moveDrag(e.screenX, e.screenY, () => {
+        if (e.cancelable) e.preventDefault();
+      });
+    };
+    const handleMouseUp = (e: MouseEvent) => {
+      if (!mouseDragging) return;
+      mouseDragging = false;
+      endDrag(e.screenX, e.screenY, false);
+    };
+    rendition.on('mousemove', handleMouseMove);
+    rendition.on('mouseup', handleMouseUp);
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
 
     const handleKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -948,6 +1033,9 @@ export function ReaderView({
 
     return () => {
       cancelled = true;
+      mouseDragging = false;
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('keydown', handleKey);
       touchStartRef.current?.dragHandle?.destroy();
       touchStartRef.current?.backStage?.remove();

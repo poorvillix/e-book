@@ -1031,10 +1031,192 @@ export interface InteractiveDragHandle {
   towardLeft: boolean;
 }
 
+export interface InteractiveSpreadDragHandle extends InteractiveDragHandle {
+  attachBackFace: (ctx: SnapshotContext) => void;
+  stage: HTMLDivElement;
+}
+
 /**
- * Forward interactive finger-following drag turn.
- * - `curl`: live Google Play Books cylindrical paper curl under your finger.
- * - `cover` / `flip`: GPU-composited Kindle / Readmoo cover slide with under-dimming.
+ * Interactive 3D spread flip drag (0deg <-> ±180deg around center spine).
+ * Starts lifting the turning half immediately, and attaches the real new back-face
+ * as soon as epub.js finishes navigating underneath.
+ */
+export function startInteractiveSpreadFlipDrag(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): InteractiveSpreadDragHandle | null {
+  const { mainEl, theme, bgColor } = ctx;
+  if (!mainEl) return null;
+
+  const spreadHandle = mountSpreadTurnStage(ctx, visualDir);
+  if (!spreadHandle) return null;
+
+  const { stage, leaf } = spreadHandle;
+  const width = mainEl.getBoundingClientRect().width || window.innerWidth || 800;
+  const isNext = visualDir === 'next';
+  const dark = isDarkTheme(theme);
+
+  leaf.style.transformOrigin = isNext ? 'left center' : 'right center';
+  leaf.style.transform = 'rotateY(0deg)';
+
+  // Dynamic bell-curve shadows on both halves driven by drag progress (0 -> 1 -> 0)
+  const peakAlpha = dark ? 0.28 : 0.14;
+  const underShadowReveal = document.createElement('div');
+  underShadowReveal.className = 'pointer-events-none absolute inset-y-0';
+  underShadowReveal.style.width = '50%';
+  underShadowReveal.style.left = isNext ? '50%' : '0';
+  underShadowReveal.style.zIndex = '2';
+  underShadowReveal.style.opacity = '0';
+  underShadowReveal.style.willChange = 'opacity';
+  underShadowReveal.style.background = isNext
+    ? `linear-gradient(to right, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`
+    : `linear-gradient(to left, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`;
+  stage.insertBefore(underShadowReveal, leaf);
+
+  const underShadowCover = document.createElement('div');
+  underShadowCover.className = 'pointer-events-none absolute inset-y-0';
+  underShadowCover.style.width = '50%';
+  underShadowCover.style.left = isNext ? '0' : '50%';
+  underShadowCover.style.zIndex = '2';
+  underShadowCover.style.opacity = '0';
+  underShadowCover.style.willChange = 'opacity';
+  underShadowCover.style.background = isNext
+    ? `linear-gradient(to left, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`
+    : `linear-gradient(to right, rgba(0,0,0,${peakAlpha}), rgba(0,0,0,${peakAlpha * 0.25}) 32%, transparent 60%)`;
+  stage.insertBefore(underShadowCover, leaf);
+
+  const frontShade = leaf.querySelector('[data-front-shade="true"]') as HTMLElement | null;
+  if (frontShade) {
+    frontShade.className = 'pointer-events-none absolute inset-0';
+    frontShade.style.animation = 'none';
+    frontShade.style.opacity = '0';
+  }
+  const frontSpecular = leaf.querySelector('[data-front-specular="true"]') as HTMLElement | null;
+  if (frontSpecular) {
+    frontSpecular.className = 'pointer-events-none absolute inset-0';
+    frontSpecular.style.animation = 'none';
+    frontSpecular.style.opacity = '0';
+  }
+
+  // Fallback paper back face mounted immediately so even rapid drags past 90deg look solid
+  let backFaceEl: HTMLDivElement = createPaperBackFace(theme, isNext);
+  let backShadeEl: HTMLDivElement | null = null;
+  leaf.appendChild(backFaceEl);
+
+  const attachBackFace = (backCtx: SnapshotContext) => {
+    if (!stage.isConnected || !backCtx.mainEl || !backCtx.viewerEl) return;
+    const newBack = captureVisiblePageCanvas(
+      backCtx.mainEl,
+      backCtx.viewerEl,
+      backCtx.bgColor,
+      `${backCtx.theme}:${backCtx.bgColor}`
+    );
+    if (!newBack) return;
+
+    const face = document.createElement('div');
+    face.className = 'flip-face flip-face-back';
+    face.style.backgroundColor = bgColor;
+    newBack.canvas.style.width = '200%';
+    newBack.canvas.style.left = isNext ? '0' : '-100%';
+    face.appendChild(newBack.canvas);
+
+    const shade = document.createElement('div');
+    shade.className = 'pointer-events-none absolute inset-0';
+    shade.style.opacity = '0';
+    shade.style.background = dark
+      ? isNext
+        ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+        : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.08) 40%, transparent 75%)'
+      : isNext
+        ? 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)'
+        : 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 40%, transparent 75%)';
+    face.appendChild(shade);
+    backShadeEl = shade;
+
+    backFaceEl.replaceWith(face);
+    backFaceEl = face;
+  };
+
+  let finished = false;
+  let currentProgress = 0;
+
+  const applyProgress = (p: number) => {
+    const clampedP = Math.min(1, Math.max(0, p));
+    currentProgress = clampedP;
+    const angle = isNext ? -180 * clampedP : 180 * clampedP;
+    leaf.style.transform = `rotateY(${angle.toFixed(2)}deg)`;
+
+    const bell = Math.sin(Math.PI * clampedP);
+    underShadowReveal.style.opacity = bell.toFixed(3);
+    underShadowCover.style.opacity = bell.toFixed(3);
+    if (frontShade) {
+      frontShade.style.opacity = (clampedP < 0.5 ? clampedP * 2 : 0).toFixed(3);
+    }
+    if (frontSpecular) {
+      frontSpecular.style.opacity = (clampedP < 0.5 ? Math.sin(clampedP * 2 * Math.PI) * 0.7 : 0).toFixed(3);
+    }
+    if (backShadeEl) {
+      backShadeEl.style.opacity = (clampedP > 0.5 ? (1 - clampedP) * 2 : 0).toFixed(3);
+    }
+  };
+
+  const dragSpan = Math.max(240, width * 0.65);
+
+  return {
+    stage,
+    width: dragSpan,
+    towardLeft: isNext,
+    attachBackFace,
+    update: (dx: number) => {
+      if (finished || !stage.isConnected) return;
+      const signed = isNext ? -dx : dx;
+      applyProgress(Math.max(0, signed) / dragSpan);
+    },
+    finish: (commit: boolean, onComplete?: () => void) => {
+      if (finished) return;
+      finished = true;
+      if (!stage.isConnected) {
+        onComplete?.();
+        return;
+      }
+      const targetP = commit ? 1 : 0;
+      const remaining = Math.abs(targetP - currentProgress);
+      const durationMs = Math.max(160, Math.round(remaining * 340));
+      leaf.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+      underShadowReveal.style.transition = `opacity ${durationMs}ms ease-out`;
+      underShadowCover.style.transition = `opacity ${durationMs}ms ease-out`;
+      if (frontShade) frontShade.style.transition = `opacity ${durationMs}ms ease-out`;
+      if (backShadeEl) backShadeEl.style.transition = `opacity ${durationMs}ms ease-out`;
+
+      const targetAngle = commit ? (isNext ? -180 : 180) : 0;
+      leaf.style.transform = `rotateY(${targetAngle}deg)`;
+      underShadowReveal.style.opacity = '0';
+      underShadowCover.style.opacity = '0';
+      if (frontShade) frontShade.style.opacity = '0';
+      if (backShadeEl) backShadeEl.style.opacity = '0';
+
+      let cleaned = false;
+      const done = () => {
+        if (cleaned) return;
+        cleaned = true;
+        stage.remove();
+        onComplete?.();
+      };
+      leaf.addEventListener('transitionend', done, { once: true });
+      window.setTimeout(done, durationMs + 100);
+    },
+    destroy: () => {
+      finished = true;
+      stage.remove();
+    },
+  };
+}
+
+/**
+ * Forward interactive finger/mouse-following drag turn (single-page).
+ * - `curl`: live Google Play Books cylindrical paper curl.
+ * - `flip`: live 3D rotateY book page lift around the spine.
+ * - `cover`: GPU-composited Kindle / Readmoo cover slide with under-dimming.
  */
 export function startInteractiveDragTurn(
   ctx: SnapshotContext,
@@ -1045,6 +1227,7 @@ export function startInteractiveDragTurn(
   if (!mainEl || !viewerEl || !overlayHost) return null;
 
   const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+  const dark = isDarkTheme(theme);
 
   if (effect === 'curl') {
     const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
@@ -1106,11 +1289,109 @@ export function startInteractiveDragTurn(
 
   const stage = document.createElement('div');
   stage.setAttribute('aria-hidden', 'true');
-  stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+  stage.className =
+    effect === 'flip'
+      ? 'book-stage pointer-events-none absolute inset-0 z-10 overflow-hidden'
+      : 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+
+  if (effect === 'flip') {
+    const underShadow = document.createElement('div');
+    underShadow.className = 'pointer-events-none absolute inset-0';
+    underShadow.style.willChange = 'opacity';
+    underShadow.style.opacity = '0';
+    underShadow.style.background = towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0.26), rgba(0,0,0,0.06) 55%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.26), rgba(0,0,0,0.06) 55%, transparent)';
+    stage.appendChild(underShadow);
+
+    const leaf = document.createElement('div');
+    leaf.style.position = 'absolute';
+    leaf.style.inset = '0';
+    leaf.style.backgroundColor = bgColor;
+    leaf.style.transformOrigin = towardLeft ? 'left center' : 'right center';
+    leaf.style.willChange = 'transform';
+    leaf.style.transform = 'rotateY(0deg)';
+    leaf.style.boxShadow = towardLeft
+      ? '14px 0 38px rgba(0,0,0,0.28), -2px 0 6px rgba(0,0,0,0.1)'
+      : '-14px 0 38px rgba(0,0,0,0.28), 2px 0 6px rgba(0,0,0,0.1)';
+    leaf.appendChild(captured.canvas);
+
+    const frontShade = document.createElement('div');
+    frontShade.className = 'pointer-events-none absolute inset-0';
+    frontShade.style.opacity = '0';
+    frontShade.style.willChange = 'opacity';
+    frontShade.style.background = towardLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.06) 38%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.06) 38%, transparent)';
+    leaf.appendChild(frontShade);
+
+    const sheen = createPaperSpecular(dark, towardLeft, '');
+    sheen.style.opacity = '0';
+    sheen.style.willChange = 'opacity';
+    leaf.appendChild(sheen);
+
+    stage.appendChild(leaf);
+    overlayHost.appendChild(stage);
+
+    let finished = false;
+    let currentP = 0;
+
+    return {
+      width,
+      towardLeft,
+      update: (dx: number) => {
+        if (finished || !stage.isConnected) return;
+        const clamped = towardLeft
+          ? Math.min(0, Math.max(-width, dx))
+          : Math.max(0, Math.min(width, dx));
+        const p = Math.min(1, Math.abs(clamped) / width);
+        currentP = p;
+        const angle = towardLeft ? -88 * p : 88 * p;
+        leaf.style.transform = `rotateY(${angle.toFixed(2)}deg)`;
+        frontShade.style.opacity = (0.85 * p).toFixed(3);
+        underShadow.style.opacity = (Math.sin(Math.PI * p) * 0.85).toFixed(3);
+        sheen.style.opacity = (Math.sin(Math.PI * p) * 0.75).toFixed(3);
+      },
+      finish: (commit: boolean, onComplete?: () => void) => {
+        if (finished) return;
+        finished = true;
+        if (!stage.isConnected) {
+          onComplete?.();
+          return;
+        }
+        const remaining = commit ? 1 - currentP : currentP;
+        const durationMs = Math.max(160, Math.round(remaining * 300));
+        leaf.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        frontShade.style.transition = `opacity ${durationMs}ms ease-out`;
+        underShadow.style.transition = `opacity ${durationMs}ms ease-out`;
+        sheen.style.transition = `opacity ${durationMs}ms ease-out`;
+
+        const targetAngle = commit ? (towardLeft ? -88 : 88) : 0;
+        leaf.style.transform = `rotateY(${targetAngle}deg)`;
+        frontShade.style.opacity = commit ? '0.85' : '0';
+        underShadow.style.opacity = '0';
+        sheen.style.opacity = '0';
+
+        let cleaned = false;
+        const done = () => {
+          if (cleaned) return;
+          cleaned = true;
+          stage.remove();
+          onComplete?.();
+        };
+        leaf.addEventListener('transitionend', done, { once: true });
+        window.setTimeout(done, durationMs + 90);
+      },
+      destroy: () => {
+        finished = true;
+        stage.remove();
+      },
+    };
+  }
 
   const underDim = document.createElement('div');
   underDim.className = 'pointer-events-none absolute inset-0';
-  underDim.style.backgroundColor = isDarkTheme(theme) ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
+  underDim.style.backgroundColor = dark ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
   underDim.style.opacity = '1';
   underDim.style.willChange = 'opacity';
   stage.appendChild(underDim);
@@ -1177,9 +1458,8 @@ export function startInteractiveDragTurn(
 }
 
 /**
- * Backward interactive finger-following drag turn (mounted over a static old-page stage
+ * Backward interactive finger/mouse-following drag turn (mounted over a static old-page stage
  * once epub.js finishes navigating to the previous page).
- * Pulls the previous page back in from the spine (left for horizontal, right for vertical).
  */
 export function mountInteractiveDragInOverStage(
   stage: HTMLDivElement,
@@ -1195,6 +1475,7 @@ export function mountInteractiveDragInOverStage(
   if (!mainEl || !viewerEl || !stage.isConnected) return null;
 
   const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+  const dark = isDarkTheme(theme);
 
   if (effect === 'curl') {
     const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
@@ -1255,9 +1536,105 @@ export function mountInteractiveDragInOverStage(
     return null;
   }
 
+  if (effect === 'flip') {
+    const underShadow = document.createElement('div');
+    underShadow.className = 'pointer-events-none absolute inset-0';
+    underShadow.style.willChange = 'opacity';
+    underShadow.style.opacity = '0';
+    underShadow.style.background = spineLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0.26), rgba(0,0,0,0.06) 55%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.26), rgba(0,0,0,0.06) 55%, transparent)';
+    stage.appendChild(underShadow);
+
+    const leaf = document.createElement('div');
+    leaf.style.position = 'absolute';
+    leaf.style.inset = '0';
+    leaf.style.backgroundColor = bgColor;
+    leaf.style.transformOrigin = spineLeft ? 'left center' : 'right center';
+    leaf.style.willChange = 'transform';
+    leaf.style.boxShadow = spineLeft
+      ? '14px 0 38px rgba(0,0,0,0.28), -2px 0 6px rgba(0,0,0,0.1)'
+      : '-14px 0 38px rgba(0,0,0,0.28), 2px 0 6px rgba(0,0,0,0.1)';
+    leaf.appendChild(captured.canvas);
+
+    const frontShade = document.createElement('div');
+    frontShade.className = 'pointer-events-none absolute inset-0';
+    frontShade.style.willChange = 'opacity';
+    frontShade.style.background = spineLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.28), rgba(0,0,0,0.06) 38%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.28), rgba(0,0,0,0.06) 38%, transparent)';
+    leaf.appendChild(frontShade);
+
+    const sheen = createPaperSpecular(dark, spineLeft, '');
+    sheen.style.willChange = 'opacity';
+    leaf.appendChild(sheen);
+
+    stage.appendChild(leaf);
+
+    let finished = false;
+    let currentP = 0;
+
+    const applyDx = (dx: number) => {
+      const clamped = spineLeft
+        ? Math.max(0, Math.min(width, dx))
+        : Math.min(0, Math.max(-width, dx));
+      const p = Math.min(1, Math.abs(clamped) / width);
+      currentP = p;
+      const angle = spineLeft ? -88 * (1 - p) : 88 * (1 - p);
+      leaf.style.transform = `rotateY(${angle.toFixed(2)}deg)`;
+      frontShade.style.opacity = (0.85 * (1 - p)).toFixed(3);
+      underShadow.style.opacity = (Math.sin(Math.PI * p) * 0.85).toFixed(3);
+      sheen.style.opacity = (Math.sin(Math.PI * p) * 0.75).toFixed(3);
+    };
+    applyDx(initialDx);
+
+    return {
+      width,
+      towardLeft: !spineLeft,
+      update: (dx: number) => {
+        if (finished || !stage.isConnected) return;
+        applyDx(dx);
+      },
+      finish: (commit: boolean, onComplete?: () => void) => {
+        if (finished) return;
+        finished = true;
+        if (!stage.isConnected) {
+          onComplete?.();
+          return;
+        }
+        const remaining = commit ? 1 - currentP : currentP;
+        const durationMs = Math.max(160, Math.round(remaining * 300));
+        leaf.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        frontShade.style.transition = `opacity ${durationMs}ms ease-out`;
+        underShadow.style.transition = `opacity ${durationMs}ms ease-out`;
+        sheen.style.transition = `opacity ${durationMs}ms ease-out`;
+
+        const targetAngle = commit ? 0 : spineLeft ? -88 : 88;
+        leaf.style.transform = `rotateY(${targetAngle}deg)`;
+        frontShade.style.opacity = commit ? '0' : '0.85';
+        underShadow.style.opacity = '0';
+        sheen.style.opacity = '0';
+
+        let cleaned = false;
+        const done = () => {
+          if (cleaned) return;
+          cleaned = true;
+          stage.remove();
+          onComplete?.();
+        };
+        leaf.addEventListener('transitionend', done, { once: true });
+        window.setTimeout(done, durationMs + 90);
+      },
+      destroy: () => {
+        finished = true;
+        stage.remove();
+      },
+    };
+  }
+
   const underDim = document.createElement('div');
   underDim.className = 'pointer-events-none absolute inset-0';
-  underDim.style.backgroundColor = isDarkTheme(theme) ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
+  underDim.style.backgroundColor = dark ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
   underDim.style.opacity = '0';
   underDim.style.willChange = 'opacity';
   stage.appendChild(underDim);
