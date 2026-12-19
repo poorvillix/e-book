@@ -34,9 +34,12 @@ import {
   InteractiveDragHandle,
   launchTurnOutSnapshot,
   mountInteractiveDragInOverStage,
+  mountSpreadCurlTurnStage,
   mountSpreadTurnStage,
   mountStaticOldPageStage,
   startInteractiveDragTurn,
+  startInteractiveSpreadCoverDrag,
+  startInteractiveSpreadCurlDrag,
   startInteractiveSpreadFlipDrag,
 } from '../services/pageFlipSnapshot';
 
@@ -465,29 +468,38 @@ export function ReaderView({
         return;
       }
 
-      // Double-page spread 3D flip: freeze both old halves, navigate epub.js underneath,
+      // Double-page spread 3D flip or open-book curl: freeze both old halves, navigate epub.js underneath,
       // then print the new opposite half onto the turning leaf's back face so all 4 faces show real text.
-      if (spreadNow && effect === 'flip') {
+      if (spreadNow && (effect === 'flip' || effect === 'curl')) {
         const beforeCfi = currentCfiRef.current;
         const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
         const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
-        const handle = mountSpreadTurnStage(ctx, visualDir);
-        if (!handle) {
+
+        const flipHandle = effect === 'flip' ? mountSpreadTurnStage(ctx, visualDir) : null;
+        const curlHandle = effect === 'curl' ? mountSpreadCurlTurnStage(ctx, visualDir) : null;
+        const activeStage = flipHandle?.stage || curlHandle?.stage || null;
+
+        if (!activeStage) {
           triggerSlideAnim(visualDir);
           if (goBack) r.prev();
           else r.next();
           return;
         }
 
+        const cleanupStage = () => {
+          if (curlHandle) curlHandle.destroy();
+          else activeStage.remove();
+        };
+
         const safetyTimer = window.setTimeout(() => {
-          if (handle.stage.isConnected) handle.stage.remove();
+          if (activeStage.isConnected) cleanupStage();
         }, 1400);
 
         try {
           await (goBack ? r.prev() : r.next());
         } catch {
           window.clearTimeout(safetyTimer);
-          handle.stage.remove();
+          cleanupStage();
           return;
         }
 
@@ -504,14 +516,18 @@ export function ReaderView({
         if (
           turnKeyRef.current !== token ||
           renditionRef.current !== r ||
-          !handle.stage.isConnected ||
+          !activeStage.isConnected ||
           !didMove
         ) {
-          handle.stage.remove();
+          cleanupStage();
           return;
         }
 
-        animateSpreadTurnStage(handle, ctx);
+        if (flipHandle) {
+          animateSpreadTurnStage(flipHandle, ctx);
+        } else if (curlHandle) {
+          curlHandle.animate(ctx);
+        }
         return;
       }
 
@@ -792,12 +808,17 @@ export function ReaderView({
           bgColor: t.bg,
         };
 
-        // Double-page spread + 3D flip: rotate half-page leaf around center spine (0 -> ±180deg)
-        if (spreadNow && effect === 'flip') {
+        // Double-page spread (open book): keep the opposite half stationary and turn only the single leaf
+        if (spreadNow && (effect === 'flip' || effect === 'curl' || effect === 'cover')) {
           const beforeCfi = currentCfiRef.current;
           const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
           const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
-          const spreadDrag = startInteractiveSpreadFlipDrag(dragCtx, visualDir);
+          const spreadDrag =
+            effect === 'flip'
+              ? startInteractiveSpreadFlipDrag(dragCtx, visualDir)
+              : effect === 'curl'
+                ? startInteractiveSpreadCurlDrag(dragCtx, visualDir)
+                : startInteractiveSpreadCoverDrag(dragCtx, visualDir);
           if (spreadDrag) {
             setShowChrome(false);
             setShowTypography(false);

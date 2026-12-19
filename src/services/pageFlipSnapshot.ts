@@ -1036,10 +1036,520 @@ export interface InteractiveSpreadDragHandle extends InteractiveDragHandle {
   stage: HTMLDivElement;
 }
 
+interface SpreadCurlController {
+  setProgress: (p: number) => void;
+  animateTo: (
+    targetP: number,
+    durationMs: number,
+    easing: 'easeInOut' | 'easeOut',
+    onComplete?: () => void
+  ) => void;
+  attachNewOppositePage: (ctx: SnapshotContext) => void;
+  destroy: () => void;
+  getProgress: () => number;
+  stage: HTMLDivElement;
+  halfWidth: number;
+}
+
+/**
+ * Physically accurate 2-page open-book paper curl (hinged at center spine M = W / 2).
+ * - Non-turning half stays 100% flat and stationary on the desk.
+ * - Only the turning half (width M) peels from outer edge to center spine while its back face
+ *   unrolls the REAL upright opposite page of the new spread over the stationary half:
+ *   tip t = W * (1 - p), fold f = W * (1 - p / 2), flap width = M * p (exact length conservation).
+ */
+function createSpreadCurlController(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): SpreadCurlController | null {
+  const { mainEl, viewerEl, overlayHost, theme, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !overlayHost) return null;
+
+  const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+  if (!prepared) return null;
+
+  const oldStationary = buildCanvasFromData(prepared, true);
+  const oldTurning = buildCanvasFromData(prepared, false);
+  if (!oldStationary || !oldTurning) return null;
+
+  overlayHost.innerHTML = '';
+
+  const stage = document.createElement('div');
+  stage.setAttribute('aria-hidden', 'true');
+  stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+
+  const W = mainEl.getBoundingClientRect().width || window.innerWidth || 800;
+  const M = W / 2;
+  const isNext = visualDir === 'next';
+  const dark = isDarkTheme(theme);
+
+  const castShadowWidth = Math.min(76, Math.max(44, Math.round(M * 0.18)));
+  const outerShadowWidth = Math.min(34, Math.max(20, Math.round(M * 0.08)));
+  const cylinderWidth = Math.min(110, Math.max(68, Math.round(M * 0.28)));
+
+  // 1. Stationary half (stays completely flat; covered gradually by the incoming new opposite page)
+  const stationaryHalf = document.createElement('div');
+  stationaryHalf.style.position = 'absolute';
+  stationaryHalf.style.top = '0';
+  stationaryHalf.style.bottom = '0';
+  stationaryHalf.style.width = `${M}px`;
+  stationaryHalf.style.left = isNext ? '0' : `${M}px`;
+  stationaryHalf.style.overflow = 'hidden';
+  stationaryHalf.style.backgroundColor = bgColor;
+  stationaryHalf.style.zIndex = '1';
+  oldStationary.canvas.style.width = `${W}px`;
+  oldStationary.canvas.style.left = isNext ? '0' : `${-M}px`;
+  stationaryHalf.appendChild(oldStationary.canvas);
+  stage.appendChild(stationaryHalf);
+
+  // 2. Cast shadow onto the revealed new turning half underneath (at fold f)
+  const castShadow = document.createElement('div');
+  castShadow.style.position = 'absolute';
+  castShadow.style.top = '0';
+  castShadow.style.bottom = '0';
+  castShadow.style.left = '0';
+  castShadow.style.width = `${castShadowWidth}px`;
+  castShadow.style.zIndex = '2';
+  castShadow.style.willChange = 'transform, opacity';
+  castShadow.style.background = dark
+    ? isNext
+      ? 'linear-gradient(to right, rgba(0,0,0,0.58), rgba(0,0,0,0.24) 40%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.58), rgba(0,0,0,0.24) 40%, transparent)'
+    : isNext
+      ? 'linear-gradient(to right, rgba(0,0,0,0.26), rgba(0,0,0,0.1) 40%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.26), rgba(0,0,0,0.1) 40%, transparent)';
+  stage.appendChild(castShadow);
+
+  // 3. Turning front half (clipped strictly between center spine M and fold f)
+  const turningHalfWrap = document.createElement('div');
+  turningHalfWrap.style.position = 'absolute';
+  turningHalfWrap.style.top = '0';
+  turningHalfWrap.style.bottom = '0';
+  turningHalfWrap.style.width = `${M}px`;
+  turningHalfWrap.style.left = isNext ? `${M}px` : '0';
+  turningHalfWrap.style.overflow = 'hidden';
+  turningHalfWrap.style.zIndex = '3';
+
+  const frontClip = document.createElement('div');
+  frontClip.style.position = 'absolute';
+  frontClip.style.inset = '0';
+  frontClip.style.overflow = 'hidden';
+  frontClip.style.willChange = 'transform';
+
+  const frontInner = document.createElement('div');
+  frontInner.style.position = 'absolute';
+  frontInner.style.inset = '0';
+  frontInner.style.backgroundColor = bgColor;
+  frontInner.style.willChange = 'transform';
+  oldTurning.canvas.style.width = `${W}px`;
+  oldTurning.canvas.style.left = isNext ? `${-M}px` : '0';
+  frontInner.appendChild(oldTurning.canvas);
+  frontClip.appendChild(frontInner);
+
+  const frontBendShade = document.createElement('div');
+  frontBendShade.style.position = 'absolute';
+  frontBendShade.style.top = '0';
+  frontBendShade.style.bottom = '0';
+  frontBendShade.style.width = '34px';
+  if (isNext) {
+    frontBendShade.style.right = '0';
+    frontBendShade.style.background = dark
+      ? 'linear-gradient(to left, rgba(0,0,0,0.34), rgba(0,0,0,0.08) 55%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.13), rgba(0,0,0,0.03) 55%, transparent)';
+  } else {
+    frontBendShade.style.left = '0';
+    frontBendShade.style.background = dark
+      ? 'linear-gradient(to right, rgba(0,0,0,0.34), rgba(0,0,0,0.08) 55%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.13), rgba(0,0,0,0.03) 55%, transparent)';
+  }
+  frontClip.appendChild(frontBendShade);
+  turningHalfWrap.appendChild(frontClip);
+  stage.appendChild(turningHalfWrap);
+
+  // 4. Outer drop shadow cast by the curled back-flap's tip onto the stationary/front page
+  const outerShadow = document.createElement('div');
+  outerShadow.style.position = 'absolute';
+  outerShadow.style.top = '0';
+  outerShadow.style.bottom = '0';
+  outerShadow.style.left = '0';
+  outerShadow.style.width = `${outerShadowWidth}px`;
+  outerShadow.style.zIndex = '4';
+  outerShadow.style.willChange = 'transform, opacity';
+  outerShadow.style.background = dark
+    ? isNext
+      ? 'linear-gradient(to left, rgba(0,0,0,0.48), rgba(0,0,0,0.15) 45%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.48), rgba(0,0,0,0.15) 45%, transparent)'
+    : isNext
+      ? 'linear-gradient(to left, rgba(0,0,0,0.2), rgba(0,0,0,0.06) 45%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.2), rgba(0,0,0,0.06) 45%, transparent)';
+  stage.appendChild(outerShadow);
+
+  // 5. Curled back-face flap (width M, displays the REAL upright new opposite page once ready)
+  const backFlap = document.createElement('div');
+  backFlap.style.position = 'absolute';
+  backFlap.style.top = '0';
+  backFlap.style.bottom = '0';
+  backFlap.style.left = '0';
+  backFlap.style.width = `${M}px`;
+  backFlap.style.overflow = 'hidden';
+  backFlap.style.zIndex = '5';
+  backFlap.style.backgroundColor = BACK_FACE_BG[theme];
+  backFlap.style.willChange = 'transform, clip-path';
+
+  const backContentHost = document.createElement('div');
+  backContentHost.style.position = 'absolute';
+  backContentHost.style.inset = '0';
+  backFlap.appendChild(backContentHost);
+
+  const cylinderLight = document.createElement('div');
+  cylinderLight.style.position = 'absolute';
+  cylinderLight.style.top = '0';
+  cylinderLight.style.bottom = '0';
+  cylinderLight.style.left = '0';
+  cylinderLight.style.width = `${cylinderWidth}px`;
+  cylinderLight.style.willChange = 'transform, opacity';
+  cylinderLight.style.background = dark
+    ? isNext
+      ? 'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.24) 44%, rgba(255,255,255,0.12) 76%, rgba(255,255,255,0.03) 90%, rgba(0,0,0,0.42) 100%)'
+      : 'linear-gradient(to left, rgba(0,0,0,0) 0%, rgba(0,0,0,0.24) 44%, rgba(255,255,255,0.12) 76%, rgba(255,255,255,0.03) 90%, rgba(0,0,0,0.42) 100%)'
+    : isNext
+      ? 'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.06) 44%, rgba(255,255,255,0.52) 76%, rgba(255,255,255,0.18) 89%, rgba(0,0,0,0.16) 100%)'
+      : 'linear-gradient(to left, rgba(0,0,0,0) 0%, rgba(0,0,0,0.06) 44%, rgba(255,255,255,0.52) 76%, rgba(255,255,255,0.18) 89%, rgba(0,0,0,0.16) 100%)';
+  backFlap.appendChild(cylinderLight);
+
+  stage.appendChild(backFlap);
+  overlayHost.appendChild(stage);
+
+  let currentP = 0;
+  let rafId: number | null = null;
+  let destroyed = false;
+
+  const setProgress = (rawP: number) => {
+    if (destroyed) return;
+    const p = Math.min(1, Math.max(0, rawP));
+    currentP = p;
+
+    const shadowBell = Math.pow(Math.sin(Math.PI * p), 0.35);
+    const flapBell = Math.min(1, p * 5) * Math.min(1, (1 - p) * 5);
+    const flapW = M * p;
+
+    if (isNext) {
+      // Right page curls left around center spine M:
+      // tip t: W -> 0, fold f: W -> M, flap spans [t, f] with width M * p.
+      const t = W * (1 - p);
+      const f = W * (1 - p / 2);
+      const localShift = M - (f - M); // 0 -> M
+
+      frontClip.style.transform = `translate3d(${-localShift}px, 0, 0)`;
+      frontInner.style.transform = `translate3d(${localShift}px, 0, 0)`;
+      frontBendShade.style.opacity = shadowBell.toFixed(3);
+
+      castShadow.style.transform = `translate3d(${f}px, 0, 0)`;
+      castShadow.style.opacity = shadowBell.toFixed(3);
+
+      backFlap.style.transform = `translate3d(${t}px, 0, 0)`;
+      backFlap.style.clipPath = `inset(0 ${(M - flapW).toFixed(2)}px 0 0)`;
+      cylinderLight.style.transform = `translate3d(${flapW - cylinderWidth}px, 0, 0)`;
+      cylinderLight.style.opacity = shadowBell.toFixed(3);
+
+      outerShadow.style.transform = `translate3d(${t - outerShadowWidth}px, 0, 0)`;
+      outerShadow.style.opacity = flapBell.toFixed(3);
+    } else {
+      // Left page curls right around center spine M:
+      // tip t: 0 -> W, fold f: 0 -> M, flap spans [f, t] with width M * p.
+      const t = W * p;
+      const f = M * p;
+
+      frontClip.style.transform = `translate3d(${f}px, 0, 0)`;
+      frontInner.style.transform = `translate3d(${-f}px, 0, 0)`;
+      frontBendShade.style.opacity = shadowBell.toFixed(3);
+
+      castShadow.style.transform = `translate3d(${f - castShadowWidth}px, 0, 0)`;
+      castShadow.style.opacity = shadowBell.toFixed(3);
+
+      backFlap.style.transform = `translate3d(${t - M}px, 0, 0)`;
+      backFlap.style.clipPath = `inset(0 0 0 ${(M - flapW).toFixed(2)}px)`;
+      cylinderLight.style.transform = `translate3d(${M - flapW}px, 0, 0)`;
+      cylinderLight.style.opacity = shadowBell.toFixed(3);
+
+      outerShadow.style.transform = `translate3d(${t}px, 0, 0)`;
+      outerShadow.style.opacity = flapBell.toFixed(3);
+    }
+  };
+
+  const attachNewOppositePage = (backCtx: SnapshotContext) => {
+    if (destroyed || !stage.isConnected || !backCtx.mainEl || !backCtx.viewerEl) return;
+    const newBack = captureVisiblePageCanvas(
+      backCtx.mainEl,
+      backCtx.viewerEl,
+      backCtx.bgColor,
+      `${backCtx.theme}:${backCtx.bgColor}`
+    );
+    if (!newBack) return;
+    backFlap.style.backgroundColor = bgColor;
+    backContentHost.innerHTML = '';
+    newBack.canvas.style.width = `${W}px`;
+    newBack.canvas.style.left = isNext ? '0' : `${-M}px`;
+    backContentHost.appendChild(newBack.canvas);
+  };
+
+  const cancelAnimation = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const destroy = () => {
+    destroyed = true;
+    cancelAnimation();
+    stage.remove();
+  };
+
+  const animateTo = (
+    targetP: number,
+    durationMs: number,
+    easing: 'easeInOut' | 'easeOut',
+    onComplete?: () => void
+  ) => {
+    cancelAnimation();
+    const startP = currentP;
+    const delta = targetP - startP;
+    if (Math.abs(delta) < 0.001 || durationMs <= 0) {
+      setProgress(targetP);
+      onComplete?.();
+      return;
+    }
+    const startAt = performance.now();
+    const step = (now: number) => {
+      if (destroyed) return;
+      const t = Math.min(1, (now - startAt) / durationMs);
+      const eased =
+        easing === 'easeOut'
+          ? 1 - Math.pow(1 - t, 3)
+          : t < 0.5
+            ? 4 * t * t * t
+            : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      setProgress(startP + delta * eased);
+      if (t < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        rafId = null;
+        onComplete?.();
+      }
+    };
+    rafId = window.requestAnimationFrame(step);
+  };
+
+  setProgress(0);
+  return {
+    setProgress,
+    animateTo,
+    attachNewOppositePage,
+    destroy,
+    getProgress: () => currentP,
+    stage,
+    halfWidth: M,
+  };
+}
+
+/**
+ * Tap/keyboard 2-page spread curl (mounts stationary half + turning half, then animates
+ * once the new spread renders underneath so the back face shows the real new opposite page).
+ */
+export function mountSpreadCurlTurnStage(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): {
+  stage: HTMLDivElement;
+  animate: (nextCtx: SnapshotContext) => void;
+  destroy: () => void;
+} | null {
+  const ctrl = createSpreadCurlController(ctx, visualDir);
+  if (!ctrl) return null;
+  return {
+    stage: ctrl.stage,
+    animate: (nextCtx: SnapshotContext) => {
+      ctrl.attachNewOppositePage(nextCtx);
+      ctrl.animateTo(1, 440, 'easeInOut', () => ctrl.destroy());
+    },
+    destroy: () => ctrl.destroy(),
+  };
+}
+
+/**
+ * Interactive 2-page spread curl drag (mouse/touch drag span = 1 single page width M).
+ */
+export function startInteractiveSpreadCurlDrag(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): InteractiveSpreadDragHandle | null {
+  const ctrl = createSpreadCurlController(ctx, visualDir);
+  if (!ctrl) return null;
+
+  const isNext = visualDir === 'next';
+  const dragSpan = Math.max(220, ctrl.halfWidth);
+  let finished = false;
+
+  return {
+    stage: ctrl.stage,
+    width: dragSpan,
+    towardLeft: isNext,
+    attachBackFace: (backCtx: SnapshotContext) => ctrl.attachNewOppositePage(backCtx),
+    update: (dx: number) => {
+      if (finished || !ctrl.stage.isConnected) return;
+      const signed = isNext ? -dx : dx;
+      ctrl.setProgress(Math.max(0, signed) / dragSpan);
+    },
+    finish: (commit: boolean, onComplete?: () => void) => {
+      if (finished) return;
+      finished = true;
+      const target = commit ? 1 : 0;
+      const remaining = Math.abs(target - ctrl.getProgress());
+      const duration = Math.max(150, Math.round(remaining * 340));
+      ctrl.animateTo(target, duration, 'easeOut', () => {
+        ctrl.destroy();
+        onComplete?.();
+      });
+    },
+    destroy: () => {
+      finished = true;
+      ctrl.destroy();
+    },
+  };
+}
+
+/**
+ * Interactive 2-page spread cover drag (slides only the turning half toward the center spine,
+ * revealing the new turning half underneath while the opposite half stays calm).
+ */
+export function startInteractiveSpreadCoverDrag(
+  ctx: SnapshotContext,
+  visualDir: 'next' | 'prev'
+): InteractiveSpreadDragHandle | null {
+  const { mainEl, viewerEl, overlayHost, theme, bgColor } = ctx;
+  if (!mainEl || !viewerEl || !overlayHost) return null;
+
+  const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+  if (!prepared) return null;
+
+  const oldStationary = buildCanvasFromData(prepared, true);
+  const oldTurning = buildCanvasFromData(prepared, false);
+  if (!oldStationary || !oldTurning) return null;
+
+  overlayHost.innerHTML = '';
+
+  const stage = document.createElement('div');
+  stage.setAttribute('aria-hidden', 'true');
+  stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+
+  const W = mainEl.getBoundingClientRect().width || window.innerWidth || 800;
+  const M = W / 2;
+  const isNext = visualDir === 'next';
+  const dark = isDarkTheme(theme);
+
+  // Stationary half stays flat until the turning half finishes sliding into the spine
+  const stationaryHalf = document.createElement('div');
+  stationaryHalf.style.position = 'absolute';
+  stationaryHalf.style.top = '0';
+  stationaryHalf.style.bottom = '0';
+  stationaryHalf.style.width = `${M}px`;
+  stationaryHalf.style.left = isNext ? '0' : `${M}px`;
+  stationaryHalf.style.overflow = 'hidden';
+  stationaryHalf.style.backgroundColor = bgColor;
+  stationaryHalf.style.zIndex = '3';
+  oldStationary.canvas.style.width = `${W}px`;
+  oldStationary.canvas.style.left = isNext ? '0' : `${-M}px`;
+  stationaryHalf.appendChild(oldStationary.canvas);
+  stage.appendChild(stationaryHalf);
+
+  // Turning half container clips the sliding sheet strictly to its own half of the book
+  const turningSlot = document.createElement('div');
+  turningSlot.style.position = 'absolute';
+  turningSlot.style.top = '0';
+  turningSlot.style.bottom = '0';
+  turningSlot.style.width = `${M}px`;
+  turningSlot.style.left = isNext ? `${M}px` : '0';
+  turningSlot.style.overflow = 'hidden';
+  turningSlot.style.zIndex = '2';
+
+  const underDim = document.createElement('div');
+  underDim.className = 'pointer-events-none absolute inset-0';
+  underDim.style.backgroundColor = dark ? 'rgba(0,0,0,0.42)' : 'rgba(0,0,0,0.14)';
+  underDim.style.opacity = '1';
+  underDim.style.willChange = 'opacity';
+  turningSlot.appendChild(underDim);
+
+  const leaf = document.createElement('div');
+  leaf.style.position = 'absolute';
+  leaf.style.inset = '0';
+  leaf.style.backgroundColor = bgColor;
+  leaf.style.willChange = 'transform';
+  leaf.style.transform = 'translate3d(0px, 0, 0)';
+  leaf.style.boxShadow = isNext
+    ? '12px 0 32px rgba(0,0,0,0.24)'
+    : '-12px 0 32px rgba(0,0,0,0.24)';
+  oldTurning.canvas.style.width = `${W}px`;
+  oldTurning.canvas.style.left = isNext ? `${-M}px` : '0';
+  leaf.appendChild(oldTurning.canvas);
+  turningSlot.appendChild(leaf);
+
+  stage.appendChild(turningSlot);
+  overlayHost.appendChild(stage);
+
+  let finished = false;
+  const dragSpan = Math.max(220, M);
+
+  return {
+    stage,
+    width: dragSpan,
+    towardLeft: isNext,
+    attachBackFace: () => {},
+    update: (dx: number) => {
+      if (finished || !stage.isConnected) return;
+      const clamped = isNext
+        ? Math.min(0, Math.max(-M, dx))
+        : Math.max(0, Math.min(M, dx));
+      const p = Math.min(1, Math.abs(clamped) / M);
+      leaf.style.transform = `translate3d(${clamped}px, 0, 0)`;
+      underDim.style.opacity = Math.max(0, 1 - p * 1.15).toFixed(3);
+    },
+    finish: (commit: boolean, onComplete?: () => void) => {
+      if (finished) return;
+      finished = true;
+      if (!stage.isConnected) {
+        onComplete?.();
+        return;
+      }
+      const durationMs = commit ? 220 : 200;
+      leaf.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+      underDim.style.transition = `opacity ${durationMs}ms ease-out`;
+      stationaryHalf.style.transition = `opacity ${durationMs}ms ease-out`;
+      const targetX = commit ? (isNext ? -M * 1.02 : M * 1.02) : 0;
+      leaf.style.transform = `translate3d(${targetX}px, 0, 0)`;
+      underDim.style.opacity = commit ? '0' : '1';
+      if (commit) stationaryHalf.style.opacity = '0';
+
+      let cleaned = false;
+      const done = () => {
+        if (cleaned) return;
+        cleaned = true;
+        stage.remove();
+        onComplete?.();
+      };
+      leaf.addEventListener('transitionend', done, { once: true });
+      window.setTimeout(done, durationMs + 90);
+    },
+    destroy: () => {
+      finished = true;
+      stage.remove();
+    },
+  };
+}
+
 /**
  * Interactive 3D spread flip drag (0deg <-> ±180deg around center spine).
- * Starts lifting the turning half immediately, and attaches the real new back-face
- * as soon as epub.js finishes navigating underneath.
+ * Drag span = 1 single page width (half screen) for effortless desktop book turning.
  */
 export function startInteractiveSpreadFlipDrag(
   ctx: SnapshotContext,
@@ -1160,7 +1670,7 @@ export function startInteractiveSpreadFlipDrag(
     }
   };
 
-  const dragSpan = Math.max(240, width * 0.65);
+  const dragSpan = Math.max(220, width * 0.5);
 
   return {
     stage,
