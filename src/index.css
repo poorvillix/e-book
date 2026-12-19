@@ -13,6 +13,28 @@
   font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
 }
 
+/* Subtle warm paper desk surface for bookshelf */
+.paper-desk-bg {
+  background-color: #f6f2ea;
+  background-image:
+    radial-gradient(at 18% 8%, rgba(217, 179, 130, 0.14) 0px, transparent 52%),
+    radial-gradient(at 85% 90%, rgba(180, 148, 110, 0.1) 0px, transparent 48%);
+}
+
+/* Physical book spine crease & paper edge polish */
+.book-cover-spine {
+  background: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 0.24) 0%,
+    rgba(255, 255, 255, 0.22) 3.2%,
+    rgba(0, 0, 0, 0.12) 5.5%,
+    rgba(255, 255, 255, 0.08) 7.5%,
+    transparent 13%,
+    transparent 96%,
+    rgba(0, 0, 0, 0.12) 100%
+  );
+}
+
 /* Slide effect */
 @keyframes pageTurnNext {
   0% {
@@ -37,11 +59,11 @@
 }
 
 .animate-page-next {
-  animation: pageTurnNext 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: pageTurnNext 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .animate-page-prev {
-  animation: pageTurnPrev 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: pageTurnPrev 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Cover (real-text paper sheet slide-off / slide-back-in) */
@@ -101,6 +123,195 @@
   animation: coverInFromRight 320ms cubic-bezier(0.22, 0.9, 0.28, 1) forwards;
 }
 
+/* Lightweight CSS Page Curl (diagonal corner peel + folded flap, zero WebGL/Canvas) */
+@keyframes curlOutLeft {
+  0% {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  }
+  45% {
+    clip-path: polygon(0 0, 76% 0, 26% 100%, 0 100%);
+  }
+  100% {
+    clip-path: polygon(0 0, 0 0, 0 100%, 0 100%);
+  }
+}
+
+@keyframes curlOutRight {
+  0% {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  }
+  45% {
+    clip-path: polygon(24% 0, 100% 0, 100% 100%, 74% 100%);
+  }
+  100% {
+    clip-path: polygon(100% 0, 100% 0, 100% 100%, 100% 100%);
+  }
+}
+
+@keyframes curlInFromLeft {
+  0% {
+    clip-path: polygon(0 0, 0 0, 0 100%, 0 100%);
+  }
+  55% {
+    clip-path: polygon(0 0, 76% 0, 26% 100%, 0 100%);
+  }
+  100% {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  }
+}
+
+@keyframes curlInFromRight {
+  0% {
+    clip-path: polygon(100% 0, 100% 0, 100% 100%, 100% 100%);
+  }
+  55% {
+    clip-path: polygon(24% 0, 100% 0, 100% 100%, 74% 100%);
+  }
+  100% {
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%);
+  }
+}
+
+.animate-curl-out-left {
+  will-change: clip-path;
+  animation: curlOutLeft 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+}
+
+.animate-curl-out-right {
+  will-change: clip-path;
+  animation: curlOutRight 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+}
+
+.animate-curl-in-left {
+  will-change: clip-path;
+  animation: curlInFromLeft 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+}
+
+.animate-curl-in-right {
+  will-change: clip-path;
+  animation: curlInFromRight 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+}
+
+.curl-flap {
+  position: absolute;
+  top: -15%;
+  bottom: -15%;
+  width: 28%;
+  pointer-events: none;
+  z-index: 4;
+  box-shadow: 0 0 36px rgba(0, 0, 0, 0.28);
+  will-change: transform, opacity;
+}
+
+@keyframes curlFlapOutLeft {
+  0% {
+    left: 102%;
+    transform: rotate(16deg) scaleX(0.35);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.95;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    left: -34%;
+    transform: rotate(10deg) scaleX(1.1);
+    opacity: 0;
+  }
+}
+
+@keyframes curlFlapOutRight {
+  0% {
+    right: 102%;
+    transform: rotate(-16deg) scaleX(0.35);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.95;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    right: -34%;
+    transform: rotate(-10deg) scaleX(1.1);
+    opacity: 0;
+  }
+}
+
+@keyframes curlFlapInLeft {
+  0% {
+    left: -34%;
+    transform: rotate(10deg) scaleX(1.1);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.95;
+  }
+  100% {
+    left: 102%;
+    transform: rotate(16deg) scaleX(0.35);
+    opacity: 0;
+  }
+}
+
+@keyframes curlFlapInRight {
+  0% {
+    right: -34%;
+    transform: rotate(-10deg) scaleX(1.1);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.95;
+  }
+  100% {
+    right: 102%;
+    transform: rotate(-16deg) scaleX(0.35);
+    opacity: 0;
+  }
+}
+
+.animate-curl-flap-out-left {
+  animation: curlFlapOutLeft 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+}
+
+.animate-curl-flap-out-right {
+  animation: curlFlapOutRight 420ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+}
+
+.animate-curl-flap-in-left {
+  animation: curlFlapInLeft 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+}
+
+.animate-curl-flap-in-right {
+  animation: curlFlapInRight 420ms cubic-bezier(0.22, 0.78, 0.32, 1) forwards;
+}
+
+@keyframes curlShadowOut {
+  0% {
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-curl-shadow-out {
+  will-change: opacity;
+  animation: curlShadowOut 420ms ease-out forwards;
+}
+
 /* 3D Book Flip (real-text Shadow DOM snapshot) */
 .book-stage {
   perspective: 2200px;
@@ -127,7 +338,7 @@
   transform: rotateY(180deg) translateZ(1px);
 }
 
-/* Single-page: left spine (horizontal book, 0 <-> -88deg keeps front face visible from frame 1) */
+/* Single-page: left spine (horizontal book) */
 @keyframes flipOutLeft {
   0% {
     transform: rotateY(0deg);
@@ -167,7 +378,7 @@
 
 .animate-flip-out-left {
   transform-origin: left center;
-  animation: flipOutLeft 380ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipOutLeft 380ms cubic-bezier(0.28, 0.78, 0.25, 1) forwards;
 }
 
 .animate-flip-in-left {
@@ -177,7 +388,7 @@
 
 .animate-flip-out-right {
   transform-origin: right center;
-  animation: flipOutRight 380ms cubic-bezier(0.32, 0.72, 0.22, 1) forwards;
+  animation: flipOutRight 380ms cubic-bezier(0.28, 0.78, 0.25, 1) forwards;
 }
 
 .animate-flip-in-right {
@@ -206,15 +417,15 @@
 
 .animate-flip-spread-next {
   transform-origin: left center;
-  animation: flipSpreadNext 480ms ease-in-out forwards;
+  animation: flipSpreadNext 460ms cubic-bezier(0.36, 0.08, 0.24, 1) forwards;
 }
 
 .animate-flip-spread-prev {
   transform-origin: right center;
-  animation: flipSpreadPrev 480ms ease-in-out forwards;
+  animation: flipSpreadPrev 460ms cubic-bezier(0.36, 0.08, 0.24, 1) forwards;
 }
 
-/* Spread flip shadows: strictly 0 at start (0deg) and end (180deg), peaking smoothly at 90deg (50%) */
+/* Spread flip shadows: strictly 0 at start (0deg) and end (180deg), peaking smoothly at 90deg */
 @keyframes spreadShadowBell {
   0% {
     opacity: 0;
@@ -257,28 +468,107 @@
   }
 }
 
+/* Paper specular sheen sweeping across turning pages */
+@keyframes flipSpecularOut {
+  0% {
+    opacity: 0;
+    transform: translate3d(20%, 0, 0);
+  }
+  45% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-28%, 0, 0);
+  }
+}
+
+@keyframes flipSpecularIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(-28%, 0, 0);
+  }
+  55% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(20%, 0, 0);
+  }
+}
+
+@keyframes spreadFrontSpecular {
+  0% {
+    opacity: 0;
+  }
+  28% {
+    opacity: 0.75;
+  }
+  50% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes spreadBackSpecular {
+  0% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 0;
+  }
+  72% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .animate-spread-shadow-bell {
   will-change: opacity;
-  animation: spreadShadowBell 480ms ease-in-out forwards;
+  animation: spreadShadowBell 460ms ease-in-out forwards;
 }
 
 .animate-spread-front-shade {
   will-change: opacity;
-  animation: spreadFrontShade 480ms ease-in-out forwards;
+  animation: spreadFrontShade 460ms ease-in-out forwards;
 }
 
 .animate-spread-back-shade {
   will-change: opacity;
-  animation: spreadBackShade 480ms ease-in-out forwards;
+  animation: spreadBackShade 460ms ease-in-out forwards;
 }
 
-/* Single-page underlying shadow fade (bell curve: 0 -> peak -> 0) */
+.animate-flip-specular-out {
+  will-change: transform, opacity;
+  animation: flipSpecularOut 380ms ease-out forwards;
+}
+
+.animate-flip-specular-in {
+  will-change: transform, opacity;
+  animation: flipSpecularIn 380ms ease-in forwards;
+}
+
+.animate-spread-front-specular {
+  will-change: opacity;
+  animation: spreadFrontSpecular 460ms ease-in-out forwards;
+}
+
+.animate-spread-back-specular {
+  will-change: opacity;
+  animation: spreadBackSpecular 460ms ease-in-out forwards;
+}
+
+/* Single-page underlying shadow fade */
 @keyframes flipShadowFadeOut {
   0% {
     opacity: 0;
   }
   25% {
-    opacity: 0.2;
+    opacity: 0.22;
   }
   100% {
     opacity: 0;
@@ -290,7 +580,7 @@
     opacity: 0;
   }
   75% {
-    opacity: 0.2;
+    opacity: 0.22;
   }
   100% {
     opacity: 0;

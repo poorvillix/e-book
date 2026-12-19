@@ -32,10 +32,12 @@ import {
   deleteCachedBook,
   formatBytes,
   getCachedBook,
+  getLastAccountEmail,
   listCachedBooks,
   loadLocalSyncState,
   saveCachedBook,
   saveLocalSyncState,
+  setLastAccountEmail,
 } from './services/bookCache';
 import { extractEpubMetadata, stripEpubExtension } from './services/epubMeta';
 import {
@@ -88,6 +90,7 @@ export default function App() {
   const [driveConnected, setDriveConnected] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const activeEmailRef = useRef<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -100,6 +103,7 @@ export default function App() {
   syncStateRef.current = syncState;
 
   const uploadTimerRef = useRef<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [driveBooks, setDriveBooks] = useState<DriveBookFile[]>([]);
   const [cachedMeta, setCachedMeta] = useState<CachedBookMeta[]>([]);
@@ -135,9 +139,10 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const refreshCachedMeta = useCallback(async () => {
+  const refreshCachedMeta = useCallback(async (emailOverride?: string | null) => {
     try {
-      const list = await listCachedBooks();
+      const targetEmail = emailOverride !== undefined ? emailOverride : activeEmailRef.current;
+      const list = await listCachedBooks(targetEmail);
       setCachedMeta(list);
       return list;
     } catch (err) {
@@ -146,11 +151,17 @@ export default function App() {
     }
   }, []);
 
-  // Load locally cached books and reading state on startup.
+  // Load locally cached books and reading state for the last signed-in account on startup.
   useEffect(() => {
     let cancelled = false;
-    Promise.all([refreshCachedMeta(), loadLocalSyncState()])
-      .then(([, localState]) => {
+    getLastAccountEmail()
+      .then(async (lastEmail) => {
+        if (cancelled) return;
+        activeEmailRef.current = lastEmail;
+        const [, localState] = await Promise.all([
+          refreshCachedMeta(lastEmail),
+          loadLocalSyncState(lastEmail, true),
+        ]);
         if (cancelled) return;
         setSyncState(localState);
         syncStateRef.current = localState;
@@ -203,7 +214,9 @@ export default function App() {
       setSyncState((prev) => {
         const next = updater(prev);
         syncStateRef.current = next;
-        saveLocalSyncState(next).catch((err) => console.error('Local save failed:', err));
+        saveLocalSyncState(next, activeEmailRef.current).catch((err) =>
+          console.error('Local save failed:', err)
+        );
         scheduleCloudUpload(next);
         return next;
       });
@@ -238,12 +251,28 @@ export default function App() {
         fetchUserProfile().catch(() => null),
         loadRemoteSyncState(),
       ]);
+
+      const nextEmail = profile?.email?.trim().toLowerCase() || null;
+      const prevEmail = activeEmailRef.current;
       if (profile) setUserProfile(profile);
 
-      const { merged, localHadNewer } = mergeSyncStates(syncStateRef.current, remote);
+      // Isolate per-account local state so switching Google accounts never merges
+      // another account's progress, bookmarks, or Drive folder into the new user's cloud.
+      let baseLocalState = syncStateRef.current;
+      if (nextEmail) {
+        const isFirstMigration = !prevEmail;
+        if (nextEmail !== prevEmail) {
+          baseLocalState = await loadLocalSyncState(nextEmail, isFirstMigration);
+        }
+        activeEmailRef.current = nextEmail;
+        await setLastAccountEmail(nextEmail).catch(() => {});
+        await refreshCachedMeta(nextEmail);
+      }
+
+      const { merged, localHadNewer } = mergeSyncStates(baseLocalState, remote);
       setSyncState(merged);
       syncStateRef.current = merged;
-      await saveLocalSyncState(merged);
+      await saveLocalSyncState(merged, nextEmail);
 
       if (localHadNewer) {
         await saveRemoteSyncState(merged);
@@ -252,6 +281,8 @@ export default function App() {
 
       if (merged.settings.rootFolderId) {
         await refreshLibraryFromDrive(merged.settings.rootFolderId);
+      } else {
+        setDriveBooks([]);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '同步資料失敗';
@@ -263,7 +294,7 @@ export default function App() {
       }
       setDriveError(msg);
     }
-  }, [refreshLibraryFromDrive]);
+  }, [refreshCachedMeta, refreshLibraryFromDrive]);
 
   const handleSignIn = async (): Promise<boolean> => {
     setSigningIn(true);
@@ -281,7 +312,7 @@ export default function App() {
         setAuthError(msg);
         setDriveError(msg);
       } else if (msg.includes('access_denied')) {
-        const deniedMsg = '你尚未同意存取權限，或此帳號不在測試使用者名單內。';
+        const deniedMsg = '無法完成登入授權（你可能取消了授權，或此帳號目前尚未獲得存取權限）。';
         setAuthError(deniedMsg);
         setDriveError(deniedMsg);
       }
@@ -296,15 +327,23 @@ export default function App() {
       window.clearTimeout(uploadTimerRef.current);
       uploadTimerRef.current = null;
     }
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
     revokeAccessToken();
     clearAccessToken();
     resetAppDataFileCache();
+    activeEmailRef.current = null;
+    setLastAccountEmail(null).catch(() => {});
     setDriveConnected(false);
     setUserProfile(null);
     setDriveBooks([]);
+    setActiveFolderId(null);
+    setSyncState(EMPTY_SYNC_STATE);
+    syncStateRef.current = EMPTY_SYNC_STATE;
     setSyncStatus('offline');
     setShowSettings(false);
     setEnteredOffline(false);
+    refreshCachedMeta(null).catch(() => {});
   };
 
   const handleUpdateSettings = useCallback(
@@ -511,9 +550,18 @@ export default function App() {
     [recentProgress, libraryBooks]
   );
 
+  const handleCancelDownload = () => {
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    setDownloading(null);
+  };
+
   const handleOpenBook = async (book: LibraryBook, forceRedownload = false) => {
     if (downloading) return;
     setDriveError(null);
+
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
 
     try {
       if (!forceRedownload) {
@@ -536,9 +584,13 @@ export default function App() {
         total: book.size || 0,
       });
 
-      const buffer = await downloadEpubFile(book.id, (loaded, total) => {
-        setDownloading((prev) => (prev ? { ...prev, loaded, total: total || prev.total } : null));
-      });
+      const buffer = await downloadEpubFile(
+        book.id,
+        (loaded, total) => {
+          setDownloading((prev) => (prev ? { ...prev, loaded, total: total || prev.total } : null));
+        },
+        controller.signal
+      );
 
       let meta: { title?: string; author?: string; coverDataUrl?: string } = {};
       try {
@@ -558,6 +610,7 @@ export default function App() {
         title: meta.title,
         author: meta.author,
         coverDataUrl: meta.coverDataUrl,
+        ownerEmail: activeEmailRef.current || undefined,
         arrayBuffer: buffer,
       };
 
@@ -565,6 +618,9 @@ export default function App() {
       await refreshCachedMeta();
       setOpeningBook(record);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '下載或開啟書籍失敗';
       if (msg.includes('401') || msg.includes('Not authenticated')) {
         setDriveConnected(false);
@@ -572,6 +628,9 @@ export default function App() {
       }
       setDriveError(msg);
     } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
       setDownloading(null);
     }
   };
@@ -582,7 +641,7 @@ export default function App() {
   };
 
   const handleClearAllCache = async () => {
-    await clearAllCachedBooks();
+    await clearAllCachedBooks(activeEmailRef.current);
     await refreshCachedMeta();
   };
 
@@ -593,7 +652,7 @@ export default function App() {
 
   if (bootLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#f6f3ec] text-stone-500">
+      <div className="paper-desk-bg flex min-h-screen items-center justify-center text-stone-500">
         <Loader2 className="h-6 w-6 animate-spin" />
       </div>
     );
@@ -602,7 +661,7 @@ export default function App() {
   // Sign-in gate screen (with optional offline shortcut if cached books exist on this device).
   if (!driveConnected && !enteredOffline) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#f6f3ec] px-4 py-12">
+      <div className="paper-desk-bg flex min-h-screen flex-col items-center justify-center px-4 py-12">
         <div className="w-full max-w-md rounded-3xl border border-stone-200/90 bg-white/90 p-8 text-center shadow-xl shadow-stone-900/5 backdrop-blur-xs">
           <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-stone-900 text-amber-300 shadow-md">
             <BookOpen className="h-7 w-7" />
@@ -672,7 +731,7 @@ export default function App() {
     return (
       <div
         key={book.id}
-        className="group flex flex-col overflow-hidden rounded-2xl border border-stone-200/80 bg-white shadow-xs transition hover:-translate-y-0.5 hover:shadow-md"
+        className="group flex flex-col overflow-hidden rounded-2xl border border-stone-200/80 bg-white/95 shadow-xs transition duration-200 hover:-translate-y-1 hover:shadow-lg hover:shadow-stone-900/10"
       >
         <button
           type="button"
@@ -687,22 +746,30 @@ export default function App() {
             />
           ) : (
             <div
-              className={`flex h-full w-full flex-col justify-between bg-gradient-to-br p-4 text-white ${colorForKey(book.id)}`}
+              className={`flex h-full w-full flex-col justify-between bg-gradient-to-br p-3.5 text-white ${colorForKey(book.id)}`}
             >
-              <span className="text-[10px] font-medium uppercase tracking-widest text-white/60">
-                EPUB
-              </span>
-              <div>
-                <p className="font-serif-tc line-clamp-4 text-sm font-semibold leading-snug sm:text-base">
-                  {book.displayTitle}
-                </p>
-                {book.author && (
-                  <p className="mt-1.5 truncate text-[11px] text-white/70">{book.author}</p>
-                )}
+              <div className="flex h-full flex-col justify-between rounded-lg border border-white/15 p-3">
+                <span className="text-[9px] font-medium uppercase tracking-[0.22em] text-amber-200/75">
+                  EPUB
+                </span>
+                <div>
+                  <p className="font-serif-tc line-clamp-4 text-sm font-semibold leading-snug sm:text-base">
+                    {book.displayTitle}
+                  </p>
+                  {book.author && (
+                    <p className="mt-1.5 truncate text-[11px] text-white/70">{book.author}</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="h-0.5 w-7 rounded-full bg-amber-300/80" />
+                  <div className="h-0.5 w-2 rounded-full bg-amber-300/40" />
+                </div>
               </div>
-              <div className="h-0.5 w-8 rounded-full bg-amber-400/80" />
             </div>
           )}
+
+          {/* Subtle physical book spine crease & edge depth */}
+          <div aria-hidden="true" className="book-cover-spine pointer-events-none absolute inset-0" />
 
           {/* Cache badge */}
           <span
@@ -765,9 +832,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#f6f3ec] text-stone-900">
+    <div className="paper-desk-bg min-h-screen text-stone-900">
       {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-stone-200/80 bg-[#f6f3ec]/90 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-stone-200/80 bg-[#f6f2ea]/88 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-stone-900 text-amber-300 shadow-xs">
@@ -831,10 +898,10 @@ export default function App() {
 
         {/* Continue reading banner */}
         {recentProgress && recentBook && !activeSeries && (
-          <section className="overflow-hidden rounded-3xl border border-stone-200/80 bg-white p-5 shadow-sm sm:p-6">
+          <section className="overflow-hidden rounded-3xl border border-stone-200/80 bg-white/95 p-5 shadow-sm shadow-stone-900/5 sm:p-6">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 items-center gap-4">
-                <div className="h-20 w-14 shrink-0 overflow-hidden rounded-xl shadow-sm">
+              <div className="flex min-w-0 flex-1 items-center gap-4">
+                <div className="relative h-22 w-15 shrink-0 overflow-hidden rounded-xl shadow-md shadow-stone-900/15">
                   {recentBook.coverDataUrl ? (
                     <img
                       src={recentBook.coverDataUrl}
@@ -846,8 +913,9 @@ export default function App() {
                       className={`h-full w-full bg-gradient-to-br ${colorForKey(recentBook.id)}`}
                     />
                   )}
+                  <div aria-hidden="true" className="book-cover-spine pointer-events-none absolute inset-0" />
                 </div>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">
                     繼續閱讀
                   </span>
@@ -859,6 +927,12 @@ export default function App() {
                     {recentProgress.chapterTitle ? `${recentProgress.chapterTitle}・` : ''}
                     {(recentProgress.percentage * 100).toFixed(1)}%
                   </p>
+                  <div className="mt-2.5 h-1.5 max-w-xs overflow-hidden rounded-full bg-stone-100">
+                    <div
+                      className="h-full rounded-full bg-amber-500 transition-[width] duration-300"
+                      style={{ width: `${Math.min(100, Math.max(2, recentProgress.percentage * 100))}%` }}
+                    />
+                  </div>
                 </div>
               </div>
               <button
@@ -990,7 +1064,7 @@ export default function App() {
                         key={series.folderId}
                         type="button"
                         onClick={() => setActiveFolderId(series.folderId)}
-                        className="group flex flex-col overflow-hidden rounded-2xl border border-stone-200/80 bg-white text-left shadow-xs transition hover:-translate-y-0.5 hover:shadow-md"
+                        className="group flex flex-col overflow-hidden rounded-2xl border border-stone-200/80 bg-white/95 text-left shadow-xs transition duration-200 hover:-translate-y-1 hover:shadow-lg hover:shadow-stone-900/10"
                       >
                         <div className="relative aspect-[2/3] w-full overflow-hidden bg-stone-100">
                           {firstCover ? (
@@ -1001,17 +1075,20 @@ export default function App() {
                             />
                           ) : (
                             <div
-                              className={`flex h-full w-full flex-col justify-between bg-gradient-to-br p-4 text-white ${colorForKey(series.folderId)}`}
+                              className={`flex h-full w-full flex-col justify-between bg-gradient-to-br p-3.5 text-white ${colorForKey(series.folderId)}`}
                             >
-                              <FolderOpen className="h-6 w-6 text-amber-300/90" />
-                              <p className="font-serif-tc line-clamp-4 text-base font-bold leading-snug">
-                                {series.folderName}
-                              </p>
-                              <span className="text-[11px] text-white/70">
-                                {series.books.length} 本 EPUB
-                              </span>
+                              <div className="flex h-full flex-col justify-between rounded-lg border border-white/15 p-3">
+                                <FolderOpen className="h-5 w-5 text-amber-300/90" />
+                                <p className="font-serif-tc line-clamp-4 text-base font-bold leading-snug">
+                                  {series.folderName}
+                                </p>
+                                <span className="text-[11px] text-white/70">
+                                  {series.books.length} 本 EPUB
+                                </span>
+                              </div>
                             </div>
                           )}
+                          <div aria-hidden="true" className="book-cover-spine pointer-events-none absolute inset-0" />
                           <span className="absolute right-2 top-2 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-md">
                             {series.books.length} 卷
                           </span>
@@ -1092,6 +1169,13 @@ export default function App() {
                 ? `${formatBytes(downloading.loaded)} / ${formatBytes(downloading.total)}`
                 : `${formatBytes(downloading.loaded)}`}
             </p>
+            <button
+              type="button"
+              onClick={handleCancelDownload}
+              className="mt-4 inline-flex items-center justify-center rounded-xl border border-stone-200 px-4 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900"
+            >
+              取消下載
+            </button>
           </div>
         </div>
       )}

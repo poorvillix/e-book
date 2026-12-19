@@ -152,12 +152,14 @@ export async function scanLibraryFolder(rootFolderId: string): Promise<{
 
 export async function downloadEpubFile(
   fileId: string,
-  onProgress?: (loaded: number, total: number) => void
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<ArrayBuffer> {
   const token = await getAccessToken({ interactive: false });
   const url = `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
+    signal,
   });
 
   if (res.status === 401) {
@@ -177,14 +179,25 @@ export async function downloadEpubFile(
   const chunks: Uint8Array[] = [];
   let loaded = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress(loaded, contentLength);
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Download aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress(loaded, contentLength);
+      }
     }
+  } catch (err) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+    }
+    throw err;
   }
 
   const combined = new Uint8Array(loaded);

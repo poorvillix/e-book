@@ -18,6 +18,7 @@ import {
   CachedBookRecord,
   FlowMode,
   FontFamily,
+  PageMargin,
   PageTurnEffect,
   ReaderSettings,
   ReaderTheme,
@@ -30,9 +31,11 @@ import { stripEpubExtension } from '../services/epubMeta';
 import {
   animateNewPageInOverStage,
   animateSpreadTurnStage,
+  InteractiveDragHandle,
   launchTurnOutSnapshot,
   mountSpreadTurnStage,
   mountStaticOldPageStage,
+  startInteractiveDragTurn,
 } from '../services/pageFlipSnapshot';
 
 interface ReaderViewProps {
@@ -62,7 +65,15 @@ interface ReaderViewProps {
 
 const THEME_STYLES: Record<
   ReaderTheme,
-  { bg: string; text: string; uiBg: string; uiBorder: string; uiText: string; label: string }
+  {
+    bg: string;
+    text: string;
+    uiBg: string;
+    uiBorder: string;
+    uiText: string;
+    label: string;
+    isDark: boolean;
+  }
 > = {
   light: {
     bg: '#ffffff',
@@ -71,6 +82,7 @@ const THEME_STYLES: Record<
     uiBorder: 'border-stone-200',
     uiText: 'text-stone-900',
     label: '紙白',
+    isDark: false,
   },
   sepia: {
     bg: '#f4ecd8',
@@ -79,6 +91,16 @@ const THEME_STYLES: Record<
     uiBorder: 'border-[#dfd2b5]',
     uiText: 'text-[#3b2f23]',
     label: '暖紙',
+    isDark: false,
+  },
+  sage: {
+    bg: '#e5efe5',
+    text: '#223127',
+    uiBg: 'bg-[#dce8dc]/95',
+    uiBorder: 'border-[#c5d8c5]',
+    uiText: 'text-[#223127]',
+    label: '墨綠',
+    isDark: false,
   },
   dark: {
     bg: '#16181c',
@@ -87,7 +109,29 @@ const THEME_STYLES: Record<
     uiBorder: 'border-stone-700',
     uiText: 'text-stone-100',
     label: '夜間',
+    isDark: true,
   },
+  oled: {
+    bg: '#000000',
+    text: '#c9c9c9',
+    uiBg: 'bg-[#0c0d10]/95',
+    uiBorder: 'border-stone-800',
+    uiText: 'text-stone-200',
+    label: '純黑',
+    isDark: true,
+  },
+};
+
+const SCROLLED_MAX_WIDTH: Record<PageMargin, string> = {
+  narrow: '860px',
+  normal: '760px',
+  wide: '640px',
+};
+
+const VIEWER_MARGIN_CLASSES: Record<PageMargin, string> = {
+  narrow: 'px-2 sm:px-5',
+  normal: 'px-3 sm:px-10',
+  wide: 'px-6 sm:px-20 md:px-28',
 };
 
 function findChapterTitle(toc: NavItem[], href?: string): string {
@@ -106,13 +150,14 @@ function findChapterTitle(toc: NavItem[], href?: string): string {
 }
 
 function buildThemeRules(s: ReaderSettings) {
-  const t = THEME_STYLES[s.theme];
+  const t = THEME_STYLES[s.theme] || THEME_STYLES.sepia;
   const fontStack =
     s.fontFamily === 'serif'
       ? '"Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif'
       : '"Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif';
   const isVertical = s.writingMode === 'vertical';
   const isScrolled = s.flowMode === 'scrolled';
+  const marginSize: PageMargin = s.marginSize || 'normal';
 
   return {
     'html, body': {
@@ -129,14 +174,20 @@ function buildThemeRules(s: ReaderSettings) {
       '-webkit-user-select': 'none !important',
       '-webkit-touch-callout': 'none !important',
       '-webkit-tap-highlight-color': 'transparent !important',
-      ...(isScrolled
+      // Only constrain max-width for horizontal scrolling; vertical-rl scrolls horizontally.
+      ...(isScrolled && !isVertical
         ? {
-            'padding-top': '18px !important',
-            'padding-bottom': '28px !important',
-            'max-width': '760px !important',
+            'padding-top': '22px !important',
+            'padding-bottom': '32px !important',
+            'max-width': `${SCROLLED_MAX_WIDTH[marginSize]} !important`,
             margin: '0 auto !important',
           }
-        : {}),
+        : isScrolled && isVertical
+          ? {
+              'padding-top': '22px !important',
+              'padding-bottom': '28px !important',
+            }
+          : {}),
     },
     'p, div, span, li': {
       color: `${t.text} !important`,
@@ -147,7 +198,7 @@ function buildThemeRules(s: ReaderSettings) {
       '-webkit-touch-callout': 'none !important',
     },
     a: {
-      color: s.theme === 'dark' ? '#fbbf24 !important' : '#b45309 !important',
+      color: t.isDark ? '#fbbf24 !important' : '#b45309 !important',
     },
     img: {
       'max-width': '100% !important',
@@ -190,7 +241,14 @@ export function ReaderView({
   const scrubDebounceRef = useRef<number | null>(null);
   const scrubSettleRef = useRef<number | null>(null);
   const scrubCleanupRef = useRef<(() => void) | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    lockedAxis: 'x' | 'y' | null;
+    dragHandle: InteractiveDragHandle | null;
+    dragGoBack: boolean;
+  } | null>(null);
   const lastTurnAtRef = useRef(0);
   const lastSwipeTurnAtRef = useRef(0);
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
@@ -201,6 +259,7 @@ export function ReaderView({
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toc, setToc] = useState<NavItem[]>([]);
+  const [currentCfi, setCurrentCfi] = useState<string>(initialProgress?.cfi || '');
   const [chapterTitle, setChapterTitle] = useState(initialProgress?.chapterTitle || '');
   const [percentage, setPercentage] = useState(initialProgress?.percentage || 0);
   const [scrubPercentage, setScrubPercentage] = useState<number | null>(null);
@@ -219,9 +278,11 @@ export function ReaderView({
   );
 
   const displayTitle = bookRecord.title || stripEpubExtension(bookRecord.name);
-  const themeStyle = THEME_STYLES[settings.theme];
+  const themeStyle = THEME_STYLES[settings.theme] || THEME_STYLES.sepia;
   const bookBookmarks = bookmarks.filter((b) => b.bookId === bookRecord.id);
   const pageTurnEffect: PageTurnEffect = settings.pageTurnEffect || 'flip';
+  const marginSize: PageMargin = settings.marginSize || 'normal';
+  const showHeaderFooter = settings.showHeaderFooter ?? true;
   const isSpread =
     settings.flowMode === 'paginated' && (settings.spreadMode || 'auto') === 'auto' && isWideScreen;
 
@@ -298,7 +359,7 @@ export function ReaderView({
     setTurnState({ dir, key });
     animTimerRef.current = window.setTimeout(() => {
       setTurnState((prev) => (prev && prev.key === key ? null : prev));
-    }, 240);
+    }, 220);
   }, []);
 
   const performTurn = useCallback(
@@ -306,8 +367,13 @@ export function ReaderView({
       const r = renditionRef.current;
       if (!r) return;
 
+      const isPaginated = flowModeRef.current === 'paginated';
+      const currentSettings = settingsRef.current;
+      const effect = currentSettings.pageTurnEffect || 'flip';
+      const cooldownMs = !isPaginated || effect === 'none' ? 60 : effect === 'slide' ? 160 : 280;
+
       const now = Date.now();
-      if (now - lastTurnAtRef.current < 300) return;
+      if (now - lastTurnAtRef.current < cooldownMs) return;
       lastTurnAtRef.current = now;
 
       setShowChrome(false);
@@ -317,9 +383,6 @@ export function ReaderView({
       turnKeyRef.current += 1;
       const token = turnKeyRef.current;
 
-      const isPaginated = flowModeRef.current === 'paginated';
-      const currentSettings = settingsRef.current;
-      const effect = currentSettings.pageTurnEffect || 'flip';
       const writingMode = writingModeRef.current;
       const spreadNow = isSpreadRef.current;
       const goBack =
@@ -338,7 +401,7 @@ export function ReaderView({
         return;
       }
 
-      const t = THEME_STYLES[currentSettings.theme];
+      const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
       const ctx = {
         mainEl: mainRef.current,
         viewerEl: viewerRef.current,
@@ -617,6 +680,7 @@ export function ReaderView({
         const cfi = location?.start?.cfi || '';
         if (!cfi) return;
         currentCfiRef.current = cfi;
+        setCurrentCfi(cfi);
 
         let pct = 0;
         if (book.locations.length() > 0) {
@@ -673,27 +737,104 @@ export function ReaderView({
 
     rendition.on('touchstart', (e: TouchEvent) => {
       if (e.changedTouches?.length) {
+        touchStartRef.current?.dragHandle?.destroy();
         touchStartRef.current = {
           x: e.changedTouches[0].screenX,
           y: e.changedTouches[0].screenY,
+          time: Date.now(),
+          lockedAxis: null,
+          dragHandle: null,
+          dragGoBack: false,
         };
       }
     });
 
-    rendition.on('touchend', (e: TouchEvent) => {
-      if (flowModeRef.current === 'scrolled' || !touchStartRef.current || !e.changedTouches?.length) {
-        touchStartRef.current = null;
+    rendition.on('touchmove', (e: TouchEvent) => {
+      const start = touchStartRef.current;
+      if (flowModeRef.current === 'scrolled' || !start || !e.changedTouches?.length) return;
+
+      const dx = e.changedTouches[0].screenX - start.x;
+      const dy = e.changedTouches[0].screenY - start.y;
+
+      if (!start.lockedAxis) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        start.lockedAxis = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y';
+      }
+      if (start.lockedAxis !== 'x') return;
+
+      const currentSettings = settingsRef.current;
+      const effect = currentSettings.pageTurnEffect || 'flip';
+      if (effect !== 'cover' && effect !== 'flip' && effect !== 'curl') return;
+
+      // Start finger-following GPU cover drag on forward swipe (next page revealed underneath).
+      if (!start.dragHandle && Math.abs(dx) >= 12) {
+        const visualDir: 'next' | 'prev' = dx < 0 ? 'next' : 'prev';
+        const writingMode = writingModeRef.current;
+        const goBack =
+          visualDir === 'prev' ? writingMode !== 'vertical' : writingMode === 'vertical';
+        if (!goBack) {
+          const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
+          const handle = startInteractiveDragTurn(
+            {
+              mainEl: mainRef.current,
+              viewerEl: viewerRef.current,
+              overlayHost: overlayHostRef.current,
+              theme: currentSettings.theme,
+              bgColor: t.bg,
+            },
+            dx < 0
+          );
+          if (handle) {
+            setShowChrome(false);
+            setShowTypography(false);
+            setShowHint(false);
+            start.dragHandle = handle;
+            start.dragGoBack = false;
+            rendition.next();
+          }
+        }
+      }
+
+      if (start.dragHandle) {
+        start.dragHandle.update(dx);
+      }
+    });
+
+    const finalizeTouch = (e: TouchEvent, isCancel: boolean) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      if (flowModeRef.current === 'scrolled' || !start) {
+        start?.dragHandle?.destroy();
         return;
       }
-      const dx = e.changedTouches[0].screenX - touchStartRef.current.x;
-      const dy = e.changedTouches[0].screenY - touchStartRef.current.y;
-      touchStartRef.current = null;
-      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+
+      const touch = e.changedTouches?.[0];
+      const dx = touch ? touch.screenX - start.x : 0;
+      const dy = touch ? touch.screenY - start.y : 0;
+
+      if (start.dragHandle) {
+        const elapsed = Math.max(1, Date.now() - start.time);
+        const velocity = Math.abs(dx) / elapsed;
+        const commit = !isCancel && (Math.abs(dx) > start.dragHandle.width * 0.2 || velocity > 0.35);
+        lastSwipeTurnAtRef.current = Date.now();
+        lastTurnAtRef.current = Date.now();
+        if (!commit) {
+          // Restore previous page underneath before spring-back finishes.
+          rendition.prev();
+        }
+        start.dragHandle.finish(commit);
+        return;
+      }
+
+      if (!isCancel && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.15) {
         lastSwipeTurnAtRef.current = Date.now();
         if (dx > 0) goPrev();
         else goNext();
       }
-    });
+    };
+
+    rendition.on('touchend', (e: TouchEvent) => finalizeTouch(e, false));
+    rendition.on('touchcancel', (e: TouchEvent) => finalizeTouch(e, true));
 
     const handleKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -723,6 +864,8 @@ export function ReaderView({
     return () => {
       cancelled = true;
       window.removeEventListener('keydown', handleKey);
+      touchStartRef.current?.dragHandle?.destroy();
+      touchStartRef.current = null;
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
       }
@@ -758,16 +901,29 @@ export function ReaderView({
   // Apply theme / font / spacing updates live only after rendition is mounted and ready.
   useEffect(() => {
     if (!ready || !renditionRef.current) return;
-    safeApplyTheme(renditionRef.current, settings);
+    safeApplyTheme(renditionRef.current, settingsRef.current);
   }, [
     ready,
     safeApplyTheme,
-    settings,
     settings.theme,
     settings.fontSize,
     settings.lineHeight,
     settings.fontFamily,
+    settings.marginSize,
   ]);
+
+  // Reflow epub.js smoothly when horizontal padding (marginSize) changes in paginated mode.
+  useEffect(() => {
+    if (!ready || !renditionRef.current || settings.flowMode !== 'paginated') return;
+    const raf = window.requestAnimationFrame(() => {
+      try {
+        (renditionRef.current as unknown as { resize?: () => void })?.resize?.();
+      } catch {
+        // Ignore resize error during transition.
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [ready, settings.marginSize, settings.flowMode]);
 
   const commitSliderJump = useCallback((rawVal: number) => {
     const val = Math.min(1, Math.max(0, rawVal));
@@ -907,7 +1063,7 @@ export function ReaderView({
   };
 
   const isCurrentBookmarked = Boolean(
-    currentCfiRef.current && bookBookmarks.some((b) => b.cfi === currentCfiRef.current)
+    currentCfi && bookBookmarks.some((b) => b.cfi === currentCfi)
   );
 
   const renderTocItems = (items: NavItem[], depth = 0) =>
@@ -921,8 +1077,8 @@ export function ReaderView({
             style={{ paddingLeft: `${16 + depth * 14}px` }}
             className={`w-full rounded-lg py-2 pr-3 text-left text-sm transition ${
               active
-                ? 'bg-amber-500/15 font-semibold text-amber-700'
-                : settings.theme === 'dark'
+                ? 'bg-amber-500/15 font-semibold text-amber-600'
+                : themeStyle.isDark
                   ? 'text-stone-300 hover:bg-stone-700/60'
                   : 'text-stone-700 hover:bg-black/5'
             }`}
@@ -1009,23 +1165,24 @@ export function ReaderView({
         </div>
       </header>
 
-      {/* Typography popover */}
+      {/* Typography panel: bottom sheet on mobile, floating popover on desktop */}
       {showTypography && showChrome && (
         <div
-          className={`absolute right-3 top-16 z-30 max-h-[80vh] w-72 overflow-y-auto rounded-2xl border p-4 shadow-2xl backdrop-blur-md sm:right-5 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText}`}
+          className={`fixed inset-x-0 bottom-0 z-30 max-h-[78vh] overflow-y-auto rounded-t-3xl border-t px-5 pb-[max(20px,env(safe-area-inset-bottom))] pt-3 shadow-2xl backdrop-blur-md sm:absolute sm:inset-x-auto sm:bottom-auto sm:right-5 sm:top-16 sm:max-h-[82vh] sm:w-80 sm:rounded-2xl sm:border sm:p-4 ${themeStyle.uiBg} ${themeStyle.uiBorder} ${themeStyle.uiText}`}
         >
+          <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-current/20 sm:hidden" />
           <div className="space-y-4 text-xs">
             {/* Theme */}
             <div>
               <p className="mb-2 font-medium opacity-70">背景主題</p>
-              <div className="grid grid-cols-3 gap-2">
-                {(['light', 'sepia', 'dark'] as ReaderTheme[]).map((t) => (
+              <div className="grid grid-cols-5 gap-1.5">
+                {(['light', 'sepia', 'sage', 'dark', 'oled'] as ReaderTheme[]).map((t) => (
                   <button
                     key={t}
                     type="button"
                     onClick={() => onUpdateSettings({ theme: t })}
                     style={{ backgroundColor: THEME_STYLES[t].bg, color: THEME_STYLES[t].text }}
-                    className={`rounded-xl border py-2 font-medium transition ${
+                    className={`rounded-xl border py-2 text-[11px] font-medium transition ${
                       settings.theme === t
                         ? 'border-amber-500 ring-2 ring-amber-500/40'
                         : 'border-black/15'
@@ -1090,6 +1247,33 @@ export function ReaderView({
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
+              </div>
+            </div>
+
+            {/* Page margin */}
+            <div>
+              <p className="mb-1.5 font-medium opacity-70">版面邊距</p>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'narrow', label: '窄' },
+                    { id: 'normal', label: '適中' },
+                    { id: 'wide', label: '寬' },
+                  ] as { id: PageMargin; label: string }[]
+                ).map((mg) => (
+                  <button
+                    key={mg.id}
+                    type="button"
+                    onClick={() => onUpdateSettings({ marginSize: mg.id })}
+                    className={`rounded-xl border py-1.5 font-medium ${
+                      marginSize === mg.id
+                        ? 'border-amber-500 bg-amber-500/15'
+                        : 'border-current/15 hover:bg-black/5'
+                    }`}
+                  >
+                    {mg.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1174,12 +1358,13 @@ export function ReaderView({
                 </div>
 
                 <div>
-                  <p className="mb-1.5 font-medium opacity-70">翻頁效果</p>
-                  <div className="grid grid-cols-2 gap-2">
+                  <p className="mb-1.5 font-medium opacity-70">翻頁效果（支援手勢拖曳）</p>
+                  <div className="grid grid-cols-3 gap-1.5">
                     {(
                       [
                         { id: 'flip', label: '立體翻書' },
                         { id: 'cover', label: '覆蓋' },
+                        { id: 'curl', label: '捲角' },
                         { id: 'slide', label: '滑動' },
                         { id: 'none', label: '無' },
                       ] as { id: PageTurnEffect; label: string }[]
@@ -1227,6 +1412,26 @@ export function ReaderView({
                 ))}
               </div>
             </div>
+
+            {/* Running header & footer toggle */}
+            <div className="flex items-center justify-between pt-0.5">
+              <span className="font-medium opacity-70">頁眉與進度顯示</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showHeaderFooter}
+                onClick={() => onUpdateSettings({ showHeaderFooter: !showHeaderFooter })}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition ${
+                  showHeaderFooter ? 'bg-amber-600' : 'bg-current/20'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition ${
+                    showHeaderFooter ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1235,7 +1440,7 @@ export function ReaderView({
       <main ref={mainRef} className="book-stage relative flex-1 select-none overflow-hidden">
         <div
           ref={viewerRef}
-          className={`h-full w-full px-3 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(24px,env(safe-area-inset-top))] sm:px-10 sm:py-8 ${
+          className={`h-full w-full pb-[max(26px,env(safe-area-inset-bottom))] pt-[max(26px,env(safe-area-inset-top))] sm:py-8 ${VIEWER_MARGIN_CLASSES[marginSize]} ${
             settings.flowMode === 'paginated' ? 'touch-pan-y' : ''
           } ${animClass}`}
         />
@@ -1246,10 +1451,9 @@ export function ReaderView({
             aria-hidden="true"
             className="pointer-events-none absolute inset-y-0 left-1/2 z-[12] w-12 -translate-x-1/2"
             style={{
-              background:
-                settings.theme === 'dark'
-                  ? 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.42) 48%, rgba(255,255,255,0.04) 50%, rgba(0,0,0,0.42) 52%, rgba(0,0,0,0))'
-                  : 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.08) 47%, rgba(0,0,0,0.16) 50%, rgba(0,0,0,0.08) 53%, rgba(0,0,0,0))',
+              background: themeStyle.isDark
+                ? 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.42) 48%, rgba(255,255,255,0.04) 50%, rgba(0,0,0,0.42) 52%, rgba(0,0,0,0))'
+                : 'linear-gradient(to right, rgba(0,0,0,0), rgba(0,0,0,0.08) 47%, rgba(0,0,0,0.16) 50%, rgba(0,0,0,0.08) 53%, rgba(0,0,0,0))',
             }}
           />
         )}
@@ -1291,17 +1495,33 @@ export function ReaderView({
           <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center px-4">
             <span className="rounded-full bg-black/65 px-4 py-1.5 text-xs text-white/95 shadow-lg backdrop-blur-md">
               {settings.flowMode === 'paginated'
-                ? '點畫面中央顯示選單・左右點擊或滑動翻頁'
+                ? '點畫面中央顯示選單・左右點擊或拖曳翻頁'
                 : '點畫面中央顯示選單與切換章節'}
             </span>
           </div>
         )}
 
-        {/* Subtle bottom-right percentage indicator when chrome is hidden */}
-        {ready && !showChrome && !showHint && (
-          <div className="pointer-events-none absolute bottom-1.5 right-4 text-[10px] tabular-nums opacity-40">
-            {(percentage * 100).toFixed(1)}%
-          </div>
+        {/* Subtle running header & footer when chrome is hidden */}
+        {ready && !showChrome && showHeaderFooter && (
+          <>
+            <div className="pointer-events-none absolute inset-x-4 top-1.5 flex items-center justify-between gap-4 text-[10px] opacity-35 sm:inset-x-10">
+              <span className="max-w-[45%] truncate">{displayTitle}</span>
+              {chapterTitle && <span className="max-w-[45%] truncate">{chapterTitle}</span>}
+            </div>
+            {!showHint && (
+              <>
+                <div className="pointer-events-none absolute bottom-1.5 right-4 text-[10px] tabular-nums opacity-40 sm:right-10">
+                  {(percentage * 100).toFixed(1)}%
+                </div>
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-current/5">
+                  <div
+                    className="h-full bg-amber-600/45 transition-[width] duration-300"
+                    style={{ width: `${Math.min(100, Math.max(0, percentage * 100))}%` }}
+                  />
+                </div>
+              </>
+            )}
+          </>
         )}
 
         {/* Side desktop arrows for paginated mode */}
@@ -1311,7 +1531,7 @@ export function ReaderView({
               type="button"
               onClick={goPrev}
               className="absolute left-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-20 transition hover:bg-black/10 hover:opacity-100 md:block"
-              aria-label="上一頁"
+              aria-label={settings.writingMode === 'vertical' ? '下一頁' : '上一頁'}
             >
               <ChevronLeft className="h-6 w-6" />
             </button>
@@ -1319,7 +1539,7 @@ export function ReaderView({
               type="button"
               onClick={goNext}
               className="absolute right-1 top-1/2 hidden -translate-y-1/2 rounded-full p-2.5 opacity-20 transition hover:bg-black/10 hover:opacity-100 md:block"
-              aria-label="下一頁"
+              aria-label={settings.writingMode === 'vertical' ? '上一頁' : '下一頁'}
             >
               <ChevronRight className="h-6 w-6" />
             </button>

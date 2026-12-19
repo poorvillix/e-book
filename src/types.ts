@@ -1,9 +1,10 @@
-export type ReaderTheme = 'light' | 'sepia' | 'dark';
+export type ReaderTheme = 'light' | 'sepia' | 'sage' | 'dark' | 'oled';
 export type FontFamily = 'serif' | 'sans';
 export type FlowMode = 'paginated' | 'scrolled';
 export type WritingMode = 'horizontal' | 'vertical';
 export type SpreadMode = 'auto' | 'none';
-export type PageTurnEffect = 'flip' | 'cover' | 'slide' | 'none';
+export type PageTurnEffect = 'flip' | 'cover' | 'curl' | 'slide' | 'none';
+export type PageMargin = 'narrow' | 'normal' | 'wide';
 
 export interface UserProfile {
   name: string;
@@ -22,6 +23,8 @@ export interface ReaderSettings {
   writingMode: WritingMode;
   spreadMode: SpreadMode;
   pageTurnEffect: PageTurnEffect;
+  marginSize?: PageMargin;
+  showHeaderFooter?: boolean;
   updatedAt: number;
 }
 
@@ -36,6 +39,8 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   writingMode: 'horizontal',
   spreadMode: 'auto',
   pageTurnEffect: 'flip',
+  marginSize: 'normal',
+  showHeaderFooter: true,
   updatedAt: 0,
 };
 
@@ -104,6 +109,7 @@ export interface CachedBookMeta {
   author?: string;
   coverDataUrl?: string;
   hasLocations?: boolean;
+  ownerEmail?: string;
 }
 
 export interface CachedBookRecord extends CachedBookMeta {

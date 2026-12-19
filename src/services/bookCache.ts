@@ -10,7 +10,13 @@ const DB_NAME = 'inkpage-epub-cache-v1';
 const DB_VERSION = 2;
 const STORE_BOOKS = 'books';
 const STORE_STATE = 'state';
-const STATE_KEY = 'syncState';
+const STATE_KEY_LEGACY = 'syncState';
+const LAST_ACCOUNT_KEY = 'lastAccountEmail';
+
+function stateKeyForAccount(accountEmail?: string | null): string {
+  const normalized = accountEmail?.trim().toLowerCase();
+  return normalized ? `syncState:${normalized}` : STATE_KEY_LEGACY;
+}
 
 function openCacheDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -42,17 +48,22 @@ function toMeta(record: CachedBookRecord): CachedBookMeta {
     author: record.author,
     coverDataUrl: record.coverDataUrl,
     hasLocations: Boolean(record.locationsJson),
+    ownerEmail: record.ownerEmail,
   };
 }
 
-export async function listCachedBooks(): Promise<CachedBookMeta[]> {
+export async function listCachedBooks(accountEmail?: string | null): Promise<CachedBookMeta[]> {
   const db = await openCacheDb();
+  const normalized = accountEmail?.trim().toLowerCase() || '';
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_BOOKS, 'readonly');
     const req = tx.objectStore(STORE_BOOKS).getAll();
     req.onsuccess = () => {
       const rows = (req.result as CachedBookRecord[]) || [];
-      resolve(rows.map(toMeta));
+      const filtered = normalized
+        ? rows.filter((r) => !r.ownerEmail || r.ownerEmail.toLowerCase() === normalized)
+        : rows;
+      resolve(filtered.map(toMeta));
     };
     req.onerror = () => reject(req.error);
   });
@@ -97,45 +108,107 @@ export async function deleteCachedBook(id: string): Promise<void> {
   });
 }
 
-export async function clearAllCachedBooks(): Promise<void> {
+export async function clearAllCachedBooks(accountEmail?: string | null): Promise<void> {
   const db = await openCacheDb();
+  const normalized = accountEmail?.trim().toLowerCase() || '';
+  if (!normalized) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_BOOKS, 'readwrite');
+      tx.objectStore(STORE_BOOKS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  const rows = await listCachedBooks(normalized);
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_BOOKS, 'readwrite');
-    tx.objectStore(STORE_BOOKS).clear();
+    const store = tx.objectStore(STORE_BOOKS);
+    for (const row of rows) {
+      store.delete(row.id);
+    }
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 }
 
-export async function loadLocalSyncState(): Promise<SyncState> {
+export async function getLastAccountEmail(): Promise<string | null> {
   const db = await openCacheDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_STATE, 'readonly');
-    const req = tx.objectStore(STORE_STATE).get(STATE_KEY);
+    const req = tx.objectStore(STORE_STATE).get(LAST_ACCOUNT_KEY);
+    req.onsuccess = () => resolve(typeof req.result === 'string' && req.result ? req.result : null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function setLastAccountEmail(email: string | null): Promise<void> {
+  const db = await openCacheDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_STATE, 'readwrite');
+    const store = tx.objectStore(STORE_STATE);
+    if (email) {
+      store.put(email.trim().toLowerCase(), LAST_ACCOUNT_KEY);
+    } else {
+      store.delete(LAST_ACCOUNT_KEY);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function normalizeSyncState(parsed: Partial<SyncState> | undefined): SyncState {
+  if (!parsed) {
+    return {
+      ...EMPTY_SYNC_STATE,
+      settings: { ...DEFAULT_READER_SETTINGS },
+      progress: {},
+      bookmarks: [],
+      deletedBookmarkIds: [],
+    };
+  }
+  return {
+    version: 1,
+    settings: { ...DEFAULT_READER_SETTINGS, ...(parsed.settings || {}) },
+    progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {},
+    bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+    deletedBookmarkIds: Array.isArray(parsed.deletedBookmarkIds) ? parsed.deletedBookmarkIds : [],
+    updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+  };
+}
+
+export async function loadLocalSyncState(
+  accountEmail?: string | null,
+  allowLegacyFallback = false
+): Promise<SyncState> {
+  const db = await openCacheDb();
+  const key = stateKeyForAccount(accountEmail);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_STATE, 'readonly');
+    const store = tx.objectStore(STORE_STATE);
+    const req = store.get(key);
     req.onsuccess = () => {
       const parsed = req.result as Partial<SyncState> | undefined;
-      if (!parsed) {
-        resolve({ ...EMPTY_SYNC_STATE, settings: { ...DEFAULT_READER_SETTINGS }, progress: {}, bookmarks: [], deletedBookmarkIds: [] });
+      if (parsed || !allowLegacyFallback || key === STATE_KEY_LEGACY) {
+        resolve(normalizeSyncState(parsed));
         return;
       }
-      resolve({
-        version: 1,
-        settings: { ...DEFAULT_READER_SETTINGS, ...(parsed.settings || {}) },
-        progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {},
-        bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-        deletedBookmarkIds: Array.isArray(parsed.deletedBookmarkIds) ? parsed.deletedBookmarkIds : [],
-        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
-      });
+      const legacyReq = store.get(STATE_KEY_LEGACY);
+      legacyReq.onsuccess = () => resolve(normalizeSyncState(legacyReq.result as Partial<SyncState> | undefined));
+      legacyReq.onerror = () => reject(legacyReq.error);
     };
     req.onerror = () => reject(req.error);
   });
 }
 
-export async function saveLocalSyncState(state: SyncState): Promise<void> {
+export async function saveLocalSyncState(
+  state: SyncState,
+  accountEmail?: string | null
+): Promise<void> {
   const db = await openCacheDb();
+  const key = stateKeyForAccount(accountEmail);
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_STATE, 'readwrite');
-    tx.objectStore(STORE_STATE).put(state, STATE_KEY);
+    tx.objectStore(STORE_STATE).put(state, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
