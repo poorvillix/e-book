@@ -340,6 +340,265 @@ function attachCleanup(leaf: HTMLElement, stage: HTMLElement, durationMs: number
   window.setTimeout(cleanup, durationMs + 180);
 }
 
+interface PaperCurlController {
+  setProgress: (p: number) => void;
+  animateTo: (targetP: number, durationMs: number, easing: 'easeInOut' | 'easeOut', onComplete?: () => void) => void;
+  cancelAnimation: () => void;
+  destroy: () => void;
+  getProgress: () => number;
+  width: number;
+}
+
+/**
+ * Google Play Books-style cylindrical paper-curl engine.
+ * Synchronizes 4 GPU layers via requestAnimationFrame:
+ * 1. Fold-locked cast shadow onto the page underneath
+ * 2. Front page clipped strictly at fold x (using double counter-translate for zero reflow)
+ * 3. Outer drop shadow cast by the curled-over flap onto the front page
+ * 4. Curled back-face containing real horizontally mirrored page text (bleed-through)
+ *    + cylindrical ridge highlight and crease shading locked to the fold line.
+ */
+function createPaperCurlController(
+  stage: HTMLDivElement,
+  prepared: PreparedPageCapture,
+  opts: {
+    width: number;
+    theme: ReaderTheme;
+    bgColor: string;
+    towardLeft: boolean;
+    initialProgress: number;
+  }
+): PaperCurlController | null {
+  const { width: W, theme, bgColor, towardLeft } = opts;
+  const frontCanvas = buildCanvasFromData(prepared, true);
+  const backCanvas = buildCanvasFromData(prepared, false);
+  if (!frontCanvas || !backCanvas) return null;
+
+  const dark = isDarkTheme(theme);
+  const castShadowWidth = Math.min(92, Math.max(54, Math.round(W * 0.16)));
+  const outerShadowWidth = Math.min(44, Math.max(26, Math.round(W * 0.08)));
+  const cylinderWidth = Math.min(150, Math.max(90, Math.round(W * 0.28)));
+
+  const curlRoot = document.createElement('div');
+  curlRoot.className = 'pointer-events-none absolute inset-0 overflow-hidden';
+
+  // Layer 1: Cast shadow onto the revealed page underneath
+  const castShadow = document.createElement('div');
+  castShadow.style.position = 'absolute';
+  castShadow.style.top = '0';
+  castShadow.style.bottom = '0';
+  castShadow.style.left = '0';
+  castShadow.style.width = `${castShadowWidth}px`;
+  castShadow.style.zIndex = '1';
+  castShadow.style.willChange = 'transform, opacity';
+  castShadow.style.background = dark
+    ? towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0.62), rgba(0,0,0,0.28) 38%, rgba(0,0,0,0.06) 72%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.62), rgba(0,0,0,0.28) 38%, rgba(0,0,0,0.06) 72%, transparent)'
+    : towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0.3), rgba(0,0,0,0.12) 38%, rgba(0,0,0,0.03) 72%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.3), rgba(0,0,0,0.12) 38%, rgba(0,0,0,0.03) 72%, transparent)';
+  curlRoot.appendChild(castShadow);
+
+  // Layer 2: Front page clipped at fold x via counter-translate (pure GPU, zero layout thrash)
+  const frontClip = document.createElement('div');
+  frontClip.style.position = 'absolute';
+  frontClip.style.inset = '0';
+  frontClip.style.overflow = 'hidden';
+  frontClip.style.zIndex = '2';
+  frontClip.style.willChange = 'transform';
+
+  const frontInner = document.createElement('div');
+  frontInner.style.position = 'absolute';
+  frontInner.style.inset = '0';
+  frontInner.style.backgroundColor = bgColor;
+  frontInner.style.willChange = 'transform';
+  frontInner.appendChild(frontCanvas.canvas);
+  frontClip.appendChild(frontInner);
+
+  // Concave shading along the front page right before it lifts into the curl
+  const frontBendShade = document.createElement('div');
+  frontBendShade.style.position = 'absolute';
+  frontBendShade.style.top = '0';
+  frontBendShade.style.bottom = '0';
+  frontBendShade.style.width = '40px';
+  if (towardLeft) {
+    frontBendShade.style.right = '0';
+    frontBendShade.style.background = dark
+      ? 'linear-gradient(to left, rgba(0,0,0,0.38), rgba(0,0,0,0.1) 50%, transparent)'
+      : 'linear-gradient(to left, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 50%, transparent)';
+  } else {
+    frontBendShade.style.left = '0';
+    frontBendShade.style.background = dark
+      ? 'linear-gradient(to right, rgba(0,0,0,0.38), rgba(0,0,0,0.1) 50%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.14), rgba(0,0,0,0.04) 50%, transparent)';
+  }
+  frontClip.appendChild(frontBendShade);
+  curlRoot.appendChild(frontClip);
+
+  // Layer 3: Outer drop shadow cast by the folded-over flap onto the front page
+  const outerShadow = document.createElement('div');
+  outerShadow.style.position = 'absolute';
+  outerShadow.style.top = '0';
+  outerShadow.style.bottom = '0';
+  outerShadow.style.left = '0';
+  outerShadow.style.width = `${outerShadowWidth}px`;
+  outerShadow.style.zIndex = '3';
+  outerShadow.style.willChange = 'transform, opacity';
+  outerShadow.style.background = dark
+    ? towardLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.52), rgba(0,0,0,0.18) 45%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.52), rgba(0,0,0,0.18) 45%, transparent)'
+    : towardLeft
+      ? 'linear-gradient(to left, rgba(0,0,0,0.22), rgba(0,0,0,0.07) 45%, transparent)'
+      : 'linear-gradient(to right, rgba(0,0,0,0.22), rgba(0,0,0,0.07) 45%, transparent)';
+  curlRoot.appendChild(outerShadow);
+
+  // Layer 4: Curled back-face with real mirrored page bleed-through + cylindrical ridge lighting
+  const backFlap = document.createElement('div');
+  backFlap.style.position = 'absolute';
+  backFlap.style.top = '0';
+  backFlap.style.bottom = '0';
+  backFlap.style.left = '0';
+  backFlap.style.width = `${W}px`;
+  backFlap.style.overflow = 'hidden';
+  backFlap.style.zIndex = '4';
+  backFlap.style.backgroundColor = BACK_FACE_BG[theme];
+  backFlap.style.willChange = 'transform, clip-path';
+
+  const mirrorWrap = document.createElement('div');
+  mirrorWrap.style.position = 'absolute';
+  mirrorWrap.style.inset = '0';
+  mirrorWrap.style.transform = 'scaleX(-1)';
+  mirrorWrap.style.opacity = dark ? '0.22' : '0.28';
+  mirrorWrap.appendChild(backCanvas.canvas);
+  backFlap.appendChild(mirrorWrap);
+
+  // Cylindrical specular ridge highlight + crease shading tracking the fold edge
+  const cylinderLight = document.createElement('div');
+  cylinderLight.style.position = 'absolute';
+  cylinderLight.style.top = '0';
+  cylinderLight.style.bottom = '0';
+  cylinderLight.style.left = '0';
+  cylinderLight.style.width = `${cylinderWidth}px`;
+  cylinderLight.style.willChange = 'transform';
+  cylinderLight.style.background = dark
+    ? towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.26) 44%, rgba(255,255,255,0.13) 76%, rgba(255,255,255,0.03) 90%, rgba(0,0,0,0.48) 100%)'
+      : 'linear-gradient(to left, rgba(0,0,0,0) 0%, rgba(0,0,0,0.26) 44%, rgba(255,255,255,0.13) 76%, rgba(255,255,255,0.03) 90%, rgba(0,0,0,0.48) 100%)'
+    : towardLeft
+      ? 'linear-gradient(to right, rgba(0,0,0,0) 0%, rgba(0,0,0,0.07) 44%, rgba(255,255,255,0.56) 76%, rgba(255,255,255,0.2) 89%, rgba(0,0,0,0.18) 100%)'
+      : 'linear-gradient(to left, rgba(0,0,0,0) 0%, rgba(0,0,0,0.07) 44%, rgba(255,255,255,0.56) 76%, rgba(255,255,255,0.2) 89%, rgba(0,0,0,0.18) 100%)';
+  backFlap.appendChild(cylinderLight);
+
+  curlRoot.appendChild(backFlap);
+  stage.appendChild(curlRoot);
+
+  let currentP = 0;
+  let rafId: number | null = null;
+  let destroyed = false;
+
+  const setProgress = (rawP: number) => {
+    if (destroyed) return;
+    const p = Math.min(1, Math.max(0, rawP));
+    currentP = p;
+
+    const shadowBell = Math.pow(Math.sin(Math.PI * p), 0.35);
+    const flapBell = Math.min(1, p * 5) * Math.min(1, (1 - p) * 5);
+
+    if (towardLeft) {
+      const x = W * (1 - p);
+      const d = W - x;
+      frontClip.style.transform = `translate3d(${x - W}px, 0, 0)`;
+      frontInner.style.transform = `translate3d(${W - x}px, 0, 0)`;
+      frontBendShade.style.opacity = `${shadowBell.toFixed(3)}`;
+
+      castShadow.style.transform = `translate3d(${x}px, 0, 0)`;
+      castShadow.style.opacity = `${shadowBell.toFixed(3)}`;
+
+      backFlap.style.clipPath = `inset(0 ${x.toFixed(2)}px 0 0)`;
+      backFlap.style.transform = `translate3d(${2 * x - W}px, 0, 0)`;
+      cylinderLight.style.transform = `translate3d(${d - cylinderWidth}px, 0, 0)`;
+
+      outerShadow.style.transform = `translate3d(${2 * x - W - outerShadowWidth}px, 0, 0)`;
+      outerShadow.style.opacity = `${flapBell.toFixed(3)}`;
+    } else {
+      const x = W * p;
+      frontClip.style.transform = `translate3d(${x}px, 0, 0)`;
+      frontInner.style.transform = `translate3d(${-x}px, 0, 0)`;
+      frontBendShade.style.opacity = `${shadowBell.toFixed(3)}`;
+
+      castShadow.style.transform = `translate3d(${x - castShadowWidth}px, 0, 0)`;
+      castShadow.style.opacity = `${shadowBell.toFixed(3)}`;
+
+      backFlap.style.clipPath = `inset(0 0 0 ${(W - x).toFixed(2)}px)`;
+      backFlap.style.transform = `translate3d(${2 * x - W}px, 0, 0)`;
+      cylinderLight.style.transform = `translate3d(${W - x}px, 0, 0)`;
+
+      outerShadow.style.transform = `translate3d(${2 * x}px, 0, 0)`;
+      outerShadow.style.opacity = `${flapBell.toFixed(3)}`;
+    }
+  };
+
+  const cancelAnimation = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const destroy = () => {
+    destroyed = true;
+    cancelAnimation();
+    curlRoot.remove();
+  };
+
+  const animateTo = (
+    targetP: number,
+    durationMs: number,
+    easing: 'easeInOut' | 'easeOut',
+    onComplete?: () => void
+  ) => {
+    cancelAnimation();
+    const startP = currentP;
+    const delta = targetP - startP;
+    if (Math.abs(delta) < 0.001 || durationMs <= 0) {
+      setProgress(targetP);
+      onComplete?.();
+      return;
+    }
+    const startAt = performance.now();
+    const step = (now: number) => {
+      if (destroyed) return;
+      const t = Math.min(1, (now - startAt) / durationMs);
+      const eased =
+        easing === 'easeOut'
+          ? 1 - Math.pow(1 - t, 3)
+          : t < 0.5
+            ? 4 * t * t * t
+            : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      setProgress(startP + delta * eased);
+      if (t < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        rafId = null;
+        onComplete?.();
+      }
+    };
+    rafId = window.requestAnimationFrame(step);
+  };
+
+  setProgress(opts.initialProgress);
+  return {
+    setProgress,
+    animateTo,
+    cancelAnimation,
+    destroy,
+    getProgress: () => currentP,
+    width: W,
+  };
+}
+
 /**
  * Animates the OLD page lifting/sliding/curling away to reveal the new page underneath.
  */
@@ -355,6 +614,40 @@ export function launchTurnOutSnapshot(
     ctx;
   if (!mainEl || !viewerEl || !overlayHost) return false;
 
+  const isSpreadFlip = effect === 'flip' && isSpread;
+  const spineLeft = isSpreadFlip ? visualDir === 'next' : writingMode !== 'vertical';
+  const towardLeft = isSpread ? visualDir === 'next' : spineLeft;
+
+  // Real Google Play Books-style cylindrical paper curl
+  if (effect === 'curl') {
+    const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+    if (!prepared) return false;
+
+    overlayHost.innerHTML = '';
+    const stage = document.createElement('div');
+    stage.setAttribute('aria-hidden', 'true');
+    stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+    overlayHost.appendChild(stage);
+
+    const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+    const ctrl = createPaperCurlController(stage, prepared, {
+      width,
+      theme,
+      bgColor,
+      towardLeft,
+      initialProgress: 0,
+    });
+    if (!ctrl) {
+      stage.remove();
+      return false;
+    }
+    ctrl.animateTo(1, 440, 'easeInOut', () => {
+      ctrl.destroy();
+      stage.remove();
+    });
+    return true;
+  }
+
   const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
   if (!captured) return false;
 
@@ -365,24 +658,14 @@ export function launchTurnOutSnapshot(
   stage.className = 'book-stage pointer-events-none absolute inset-0 z-10';
 
   const dark = isDarkTheme(theme);
-  const isSpreadFlip = effect === 'flip' && isSpread;
-  const spineLeft = isSpreadFlip ? visualDir === 'next' : writingMode !== 'vertical';
-  const towardLeft = isSpread ? visualDir === 'next' : spineLeft;
 
   const underShadow = document.createElement('div');
-  underShadow.className =
-    effect === 'curl'
-      ? 'animate-curl-shadow-out absolute inset-0'
-      : 'animate-flip-shadow-out absolute inset-0';
+  underShadow.className = 'animate-flip-shadow-out absolute inset-0';
   if (isSpreadFlip) {
     underShadow.style.background =
       visualDir === 'next'
         ? 'linear-gradient(to right, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)'
         : 'linear-gradient(to left, transparent 48%, rgba(0,0,0,0.22) 50%, rgba(0,0,0,0.03) 80%, transparent)';
-  } else if (effect === 'curl') {
-    underShadow.style.background = towardLeft
-      ? 'linear-gradient(125deg, transparent 25%, rgba(0,0,0,0.14) 65%, rgba(0,0,0,0.24))'
-      : 'linear-gradient(235deg, transparent 25%, rgba(0,0,0,0.14) 65%, rgba(0,0,0,0.24))';
   } else {
     underShadow.style.background = towardLeft
       ? 'linear-gradient(to right, rgba(0,0,0,0.2), rgba(0,0,0,0.04) 55%, transparent)'
@@ -406,11 +689,9 @@ export function launchTurnOutSnapshot(
     leaf.style.right = '0';
   }
 
-  if (effect !== 'curl') {
-    leaf.style.boxShadow = towardLeft
-      ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
-      : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
-  }
+  leaf.style.boxShadow = towardLeft
+    ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
 
   const frontFace = document.createElement('div');
   frontFace.className = isSpreadFlip
@@ -435,27 +716,10 @@ export function launchTurnOutSnapshot(
   }
 
   stage.appendChild(leaf);
-
-  // Lightweight folded paper corner flap for CSS curl effect
-  if (effect === 'curl') {
-    const flap = document.createElement('div');
-    flap.className = towardLeft ? 'curl-flap animate-curl-flap-out-left' : 'curl-flap animate-curl-flap-out-right';
-    flap.style.background = dark
-      ? towardLeft
-        ? `linear-gradient(135deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.08) 46%, rgba(0,0,0,0.5) 100%)`
-        : `linear-gradient(225deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.08) 46%, rgba(0,0,0,0.5) 100%)`
-      : towardLeft
-        ? `linear-gradient(135deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.75) 42%, rgba(0,0,0,0.14) 100%)`
-        : `linear-gradient(225deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.75) 42%, rgba(0,0,0,0.14) 100%)`;
-    stage.appendChild(flap);
-  }
-
   overlayHost.appendChild(stage);
 
   if (effect === 'cover') {
     leaf.className = towardLeft ? 'animate-cover-out-left' : 'animate-cover-out-right';
-  } else if (effect === 'curl') {
-    leaf.className = towardLeft ? 'animate-curl-out-left' : 'animate-curl-out-right';
   } else if (isSpreadFlip) {
     leaf.className = `flip-leaf ${visualDir === 'next' ? 'animate-flip-spread-next' : 'animate-flip-spread-prev'}`;
   } else {
@@ -463,7 +727,7 @@ export function launchTurnOutSnapshot(
   }
   void leaf.offsetWidth;
 
-  const durationMs = effect === 'cover' ? 320 : effect === 'curl' ? 420 : isSpreadFlip ? 460 : 380;
+  const durationMs = effect === 'cover' ? 320 : isSpreadFlip ? 460 : 380;
   attachCleanup(leaf, stage, durationMs);
   return true;
 }
@@ -509,6 +773,34 @@ export function animateNewPageInOverStage(
   const { mainEl, viewerEl, effect, writingMode, theme, bgColor } = ctx;
   if (!mainEl || !viewerEl || !stage.isConnected) return false;
 
+  const spineLeft = writingMode !== 'vertical';
+
+  // Real Google Play Books-style cylindrical paper uncurl back down from the spine
+  if (effect === 'curl') {
+    const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+    if (!prepared) {
+      stage.remove();
+      return false;
+    }
+    const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+    const ctrl = createPaperCurlController(stage, prepared, {
+      width,
+      theme,
+      bgColor,
+      towardLeft: spineLeft,
+      initialProgress: 1,
+    });
+    if (!ctrl) {
+      stage.remove();
+      return false;
+    }
+    ctrl.animateTo(0, 440, 'easeInOut', () => {
+      ctrl.destroy();
+      stage.remove();
+    });
+    return true;
+  }
+
   const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
   if (!captured) {
     stage.remove();
@@ -516,7 +808,6 @@ export function animateNewPageInOverStage(
   }
 
   const dark = isDarkTheme(theme);
-  const spineLeft = writingMode !== 'vertical';
 
   const underShadow = document.createElement('div');
   underShadow.className = 'animate-flip-shadow-in absolute inset-0';
@@ -529,11 +820,9 @@ export function animateNewPageInOverStage(
   leaf.style.position = 'absolute';
   leaf.style.inset = '0';
   leaf.style.pointerEvents = 'none';
-  if (effect !== 'curl') {
-    leaf.style.boxShadow = spineLeft
-      ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
-      : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
-  }
+  leaf.style.boxShadow = spineLeft
+    ? '14px 0 38px rgba(0,0,0,0.26), -2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 38px rgba(0,0,0,0.26), 2px 0 6px rgba(0,0,0,0.1)';
 
   const frontFace = document.createElement('div');
   frontFace.className = 'absolute inset-0 overflow-hidden';
@@ -553,29 +842,14 @@ export function animateNewPageInOverStage(
   leaf.appendChild(frontFace);
   stage.appendChild(leaf);
 
-  if (effect === 'curl') {
-    const flap = document.createElement('div');
-    flap.className = spineLeft ? 'curl-flap animate-curl-flap-in-left' : 'curl-flap animate-curl-flap-in-right';
-    flap.style.background = dark
-      ? spineLeft
-        ? `linear-gradient(135deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.08) 46%, rgba(0,0,0,0.5) 100%)`
-        : `linear-gradient(225deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.08) 46%, rgba(0,0,0,0.5) 100%)`
-      : spineLeft
-        ? `linear-gradient(135deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.75) 42%, rgba(0,0,0,0.14) 100%)`
-        : `linear-gradient(225deg, ${BACK_FACE_BG[theme]} 0%, rgba(255,255,255,0.75) 42%, rgba(0,0,0,0.14) 100%)`;
-    stage.appendChild(flap);
-  }
-
   if (effect === 'cover') {
     leaf.className = spineLeft ? 'animate-cover-in-left' : 'animate-cover-in-right';
-  } else if (effect === 'curl') {
-    leaf.className = spineLeft ? 'animate-curl-in-left' : 'animate-curl-in-right';
   } else {
     leaf.className = spineLeft ? 'animate-flip-in-left' : 'animate-flip-in-right';
   }
   void leaf.offsetWidth;
 
-  const durationMs = effect === 'cover' ? 320 : effect === 'curl' ? 420 : 380;
+  const durationMs = effect === 'cover' ? 320 : 380;
   attachCleanup(leaf, stage, durationMs);
   return true;
 }
@@ -758,17 +1032,73 @@ export interface InteractiveDragHandle {
 }
 
 /**
- * GPU-composited finger-following cover drag turn (Kindle / Apple Books style).
- * Only updates `transform: translate3d(...)` and `opacity` during touchmove for 60/120fps.
+ * Forward interactive finger-following drag turn.
+ * - `curl`: live Google Play Books cylindrical paper curl under your finger.
+ * - `cover` / `flip`: GPU-composited Kindle / Readmoo cover slide with under-dimming.
  */
 export function startInteractiveDragTurn(
   ctx: SnapshotContext,
-  towardLeft: boolean
+  towardLeft: boolean,
+  effect: 'cover' | 'curl' | 'flip' = 'cover'
 ): InteractiveDragHandle | null {
   const { mainEl, viewerEl, overlayHost, theme, bgColor } = ctx;
   if (!mainEl || !viewerEl || !overlayHost) return null;
 
   const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+
+  if (effect === 'curl') {
+    const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+    if (!prepared) return null;
+
+    overlayHost.innerHTML = '';
+    const stage = document.createElement('div');
+    stage.setAttribute('aria-hidden', 'true');
+    stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
+    overlayHost.appendChild(stage);
+
+    const ctrl = createPaperCurlController(stage, prepared, {
+      width,
+      theme,
+      bgColor,
+      towardLeft,
+      initialProgress: 0,
+    });
+    if (!ctrl) {
+      stage.remove();
+      return null;
+    }
+
+    let finished = false;
+    return {
+      width,
+      towardLeft,
+      update: (dx: number) => {
+        if (finished) return;
+        const clamped = towardLeft
+          ? Math.min(0, Math.max(-width, dx))
+          : Math.max(0, Math.min(width, dx));
+        ctrl.setProgress(Math.abs(clamped) / width);
+      },
+      finish: (commit: boolean, onComplete?: () => void) => {
+        if (finished) return;
+        finished = true;
+        const target = commit ? 1 : 0;
+        const remaining = Math.abs(target - ctrl.getProgress());
+        const duration = Math.max(140, Math.round(remaining * 340));
+        ctrl.animateTo(target, duration, 'easeOut', () => {
+          ctrl.destroy();
+          stage.remove();
+          onComplete?.();
+        });
+      },
+      destroy: () => {
+        finished = true;
+        ctrl.destroy();
+        stage.remove();
+      },
+    };
+  }
+
   const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
   if (!captured) return null;
 
@@ -778,7 +1108,6 @@ export function startInteractiveDragTurn(
   stage.setAttribute('aria-hidden', 'true');
   stage.className = 'pointer-events-none absolute inset-0 z-10 overflow-hidden';
 
-  // Soft underlying dim veil that brightens smoothly as the top page moves away.
   const underDim = document.createElement('div');
   underDim.className = 'pointer-events-none absolute inset-0';
   underDim.style.backgroundColor = isDarkTheme(theme) ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
@@ -845,4 +1174,152 @@ export function startInteractiveDragTurn(
   };
 
   return { update, finish, destroy, width, towardLeft };
+}
+
+/**
+ * Backward interactive finger-following drag turn (mounted over a static old-page stage
+ * once epub.js finishes navigating to the previous page).
+ * Pulls the previous page back in from the spine (left for horizontal, right for vertical).
+ */
+export function mountInteractiveDragInOverStage(
+  stage: HTMLDivElement,
+  ctx: SnapshotContext,
+  opts: {
+    effect: 'cover' | 'curl' | 'flip';
+    spineLeft: boolean;
+    initialDx: number;
+  }
+): InteractiveDragHandle | null {
+  const { mainEl, viewerEl, theme, bgColor } = ctx;
+  const { effect, spineLeft, initialDx } = opts;
+  if (!mainEl || !viewerEl || !stage.isConnected) return null;
+
+  const width = mainEl.getBoundingClientRect().width || window.innerWidth || 360;
+
+  if (effect === 'curl') {
+    const prepared = preparePageCaptureData(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+    if (!prepared) {
+      stage.remove();
+      return null;
+    }
+
+    const clampedInit = spineLeft
+      ? Math.max(0, Math.min(width, initialDx))
+      : Math.min(0, Math.max(-width, initialDx));
+    const ctrl = createPaperCurlController(stage, prepared, {
+      width,
+      theme,
+      bgColor,
+      towardLeft: spineLeft,
+      initialProgress: 1 - Math.abs(clampedInit) / width,
+    });
+    if (!ctrl) {
+      stage.remove();
+      return null;
+    }
+
+    let finished = false;
+    return {
+      width,
+      towardLeft: !spineLeft,
+      update: (dx: number) => {
+        if (finished) return;
+        const clamped = spineLeft
+          ? Math.max(0, Math.min(width, dx))
+          : Math.min(0, Math.max(-width, dx));
+        ctrl.setProgress(1 - Math.abs(clamped) / width);
+      },
+      finish: (commit: boolean, onComplete?: () => void) => {
+        if (finished) return;
+        finished = true;
+        const target = commit ? 0 : 1;
+        const remaining = Math.abs(target - ctrl.getProgress());
+        const duration = Math.max(150, Math.round(remaining * 340));
+        ctrl.animateTo(target, duration, 'easeOut', () => {
+          ctrl.destroy();
+          stage.remove();
+          onComplete?.();
+        });
+      },
+      destroy: () => {
+        finished = true;
+        ctrl.destroy();
+        stage.remove();
+      },
+    };
+  }
+
+  const captured = captureVisiblePageCanvas(mainEl, viewerEl, bgColor, `${theme}:${bgColor}`);
+  if (!captured) {
+    stage.remove();
+    return null;
+  }
+
+  const underDim = document.createElement('div');
+  underDim.className = 'pointer-events-none absolute inset-0';
+  underDim.style.backgroundColor = isDarkTheme(theme) ? 'rgba(0,0,0,0.45)' : 'rgba(0,0,0,0.16)';
+  underDim.style.opacity = '0';
+  underDim.style.willChange = 'opacity';
+  stage.appendChild(underDim);
+
+  const leaf = document.createElement('div');
+  leaf.style.position = 'absolute';
+  leaf.style.inset = '0';
+  leaf.style.backgroundColor = bgColor;
+  leaf.style.willChange = 'transform';
+  leaf.style.boxShadow = spineLeft
+    ? '14px 0 36px rgba(0,0,0,0.28), 2px 0 6px rgba(0,0,0,0.1)'
+    : '-14px 0 36px rgba(0,0,0,0.28), -2px 0 6px rgba(0,0,0,0.1)';
+  leaf.appendChild(captured.canvas);
+  stage.appendChild(leaf);
+
+  let finished = false;
+
+  const applyDx = (dx: number) => {
+    const clamped = spineLeft
+      ? Math.max(0, Math.min(width, dx))
+      : Math.min(0, Math.max(-width, dx));
+    const progress = Math.min(1, Math.abs(clamped) / width);
+    const offset = spineLeft ? -width + clamped : width + clamped;
+    leaf.style.transform = `translate3d(${offset}px, 0, 0)`;
+    underDim.style.opacity = `${Math.min(1, progress * 1.1).toFixed(3)}`;
+  };
+  applyDx(initialDx);
+
+  return {
+    width,
+    towardLeft: !spineLeft,
+    update: (dx: number) => {
+      if (finished || !stage.isConnected) return;
+      applyDx(dx);
+    },
+    finish: (commit: boolean, onComplete?: () => void) => {
+      if (finished) return;
+      finished = true;
+      if (!stage.isConnected) {
+        onComplete?.();
+        return;
+      }
+      const durationMs = commit ? 230 : 210;
+      leaf.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+      underDim.style.transition = `opacity ${durationMs}ms ease-out`;
+      const targetX = commit ? 0 : spineLeft ? -width * 1.04 : width * 1.04;
+      leaf.style.transform = `translate3d(${targetX}px, 0, 0)`;
+      underDim.style.opacity = commit ? '1' : '0';
+
+      let cleaned = false;
+      const done = () => {
+        if (cleaned) return;
+        cleaned = true;
+        stage.remove();
+        onComplete?.();
+      };
+      leaf.addEventListener('transitionend', done, { once: true });
+      window.setTimeout(done, durationMs + 90);
+    },
+    destroy: () => {
+      finished = true;
+      stage.remove();
+    },
+  };
 }

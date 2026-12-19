@@ -33,6 +33,7 @@ import {
   animateSpreadTurnStage,
   InteractiveDragHandle,
   launchTurnOutSnapshot,
+  mountInteractiveDragInOverStage,
   mountSpreadTurnStage,
   mountStaticOldPageStage,
   startInteractiveDragTurn,
@@ -248,6 +249,10 @@ export function ReaderView({
     lockedAxis: 'x' | 'y' | null;
     dragHandle: InteractiveDragHandle | null;
     dragGoBack: boolean;
+    backStage: HTMLDivElement | null;
+    lastDx: number;
+    ended: boolean;
+    pendingCommit: boolean | null;
   } | null>(null);
   const lastTurnAtRef = useRef(0);
   const lastSwipeTurnAtRef = useRef(0);
@@ -738,6 +743,7 @@ export function ReaderView({
     rendition.on('touchstart', (e: TouchEvent) => {
       if (e.changedTouches?.length) {
         touchStartRef.current?.dragHandle?.destroy();
+        touchStartRef.current?.backStage?.remove();
         touchStartRef.current = {
           x: e.changedTouches[0].screenX,
           y: e.changedTouches[0].screenY,
@@ -745,6 +751,10 @@ export function ReaderView({
           lockedAxis: null,
           dragHandle: null,
           dragGoBack: false,
+          backStage: null,
+          lastDx: 0,
+          ended: false,
+          pendingCommit: null,
         };
       }
     });
@@ -755,6 +765,7 @@ export function ReaderView({
 
       const dx = e.changedTouches[0].screenX - start.x;
       const dy = e.changedTouches[0].screenY - start.y;
+      start.lastDx = dx;
 
       if (!start.lockedAxis) {
         if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
@@ -766,24 +777,22 @@ export function ReaderView({
       const effect = currentSettings.pageTurnEffect || 'flip';
       if (effect !== 'cover' && effect !== 'flip' && effect !== 'curl') return;
 
-      // Start finger-following GPU cover drag on forward swipe (next page revealed underneath).
-      if (!start.dragHandle && Math.abs(dx) >= 12) {
+      if (!start.dragHandle && !start.backStage && Math.abs(dx) >= 12) {
         const visualDir: 'next' | 'prev' = dx < 0 ? 'next' : 'prev';
         const writingMode = writingModeRef.current;
         const goBack =
           visualDir === 'prev' ? writingMode !== 'vertical' : writingMode === 'vertical';
+        const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
+        const dragCtx = {
+          mainEl: mainRef.current,
+          viewerEl: viewerRef.current,
+          overlayHost: overlayHostRef.current,
+          theme: currentSettings.theme,
+          bgColor: t.bg,
+        };
+
         if (!goBack) {
-          const t = THEME_STYLES[currentSettings.theme] || THEME_STYLES.sepia;
-          const handle = startInteractiveDragTurn(
-            {
-              mainEl: mainRef.current,
-              viewerEl: viewerRef.current,
-              overlayHost: overlayHostRef.current,
-              theme: currentSettings.theme,
-              bgColor: t.bg,
-            },
-            dx < 0
-          );
+          const handle = startInteractiveDragTurn(dragCtx, dx < 0, effect);
           if (handle) {
             setShowChrome(false);
             setShowTypography(false);
@@ -791,6 +800,71 @@ export function ReaderView({
             start.dragHandle = handle;
             start.dragGoBack = false;
             rendition.next();
+          }
+        } else {
+          // Backward bidirectional drag: freeze old page, navigate prev underneath,
+          // then mount the previous page sliding/uncurling live with the finger.
+          const beforeCfi = currentCfiRef.current;
+          const containerEl = viewerRef.current?.querySelector('.epub-container') as HTMLElement | null;
+          const beforeScrollLeft = containerEl?.scrollLeft ?? 0;
+          const stage = mountStaticOldPageStage(dragCtx);
+          if (stage) {
+            setShowChrome(false);
+            setShowTypography(false);
+            setShowHint(false);
+            start.backStage = stage;
+            start.dragGoBack = true;
+
+            const safetyTimer = window.setTimeout(() => {
+              if (stage.isConnected && !start.dragHandle) {
+                stage.remove();
+              }
+            }, 1400);
+
+            Promise.resolve(rendition.prev())
+              .then(
+                () =>
+                  new Promise<void>((resolve) =>
+                    window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+                  )
+              )
+              .then(() => {
+                window.clearTimeout(safetyTimer);
+                if (!stage.isConnected || renditionRef.current !== rendition) {
+                  stage.remove();
+                  return;
+                }
+                const afterScrollLeft =
+                  (viewerRef.current?.querySelector('.epub-container') as HTMLElement | null)
+                    ?.scrollLeft ?? 0;
+                const didMove =
+                  currentCfiRef.current !== beforeCfi || afterScrollLeft !== beforeScrollLeft;
+                if (!didMove) {
+                  stage.remove();
+                  start.backStage = null;
+                  return;
+                }
+
+                const handle = mountInteractiveDragInOverStage(stage, dragCtx, {
+                  effect,
+                  spineLeft: writingMode !== 'vertical',
+                  initialDx: start.lastDx,
+                });
+                if (!handle) return;
+
+                start.dragHandle = handle;
+                if (start.ended) {
+                  const commit = Boolean(start.pendingCommit);
+                  if (!commit) {
+                    rendition.next();
+                  }
+                  handle.finish(commit);
+                }
+              })
+              .catch(() => {
+                window.clearTimeout(safetyTimer);
+                stage.remove();
+              });
           }
         }
       }
@@ -805,24 +879,35 @@ export function ReaderView({
       touchStartRef.current = null;
       if (flowModeRef.current === 'scrolled' || !start) {
         start?.dragHandle?.destroy();
+        start?.backStage?.remove();
         return;
       }
 
+      start.ended = true;
       const touch = e.changedTouches?.[0];
-      const dx = touch ? touch.screenX - start.x : 0;
+      const dx = touch ? touch.screenX - start.x : start.lastDx;
       const dy = touch ? touch.screenY - start.y : 0;
+      const elapsed = Math.max(1, Date.now() - start.time);
+      const velocity = Math.abs(dx) / elapsed;
 
       if (start.dragHandle) {
-        const elapsed = Math.max(1, Date.now() - start.time);
-        const velocity = Math.abs(dx) / elapsed;
         const commit = !isCancel && (Math.abs(dx) > start.dragHandle.width * 0.2 || velocity > 0.35);
         lastSwipeTurnAtRef.current = Date.now();
         lastTurnAtRef.current = Date.now();
         if (!commit) {
-          // Restore previous page underneath before spring-back finishes.
-          rendition.prev();
+          if (start.dragGoBack) rendition.next();
+          else rendition.prev();
         }
         start.dragHandle.finish(commit);
+        return;
+      }
+
+      if (start.backStage) {
+        const width = mainRef.current?.getBoundingClientRect().width || window.innerWidth || 360;
+        const commit = !isCancel && (Math.abs(dx) > width * 0.2 || velocity > 0.35);
+        start.pendingCommit = commit;
+        lastSwipeTurnAtRef.current = Date.now();
+        lastTurnAtRef.current = Date.now();
         return;
       }
 
@@ -865,6 +950,7 @@ export function ReaderView({
       cancelled = true;
       window.removeEventListener('keydown', handleKey);
       touchStartRef.current?.dragHandle?.destroy();
+      touchStartRef.current?.backStage?.remove();
       touchStartRef.current = null;
       if (animTimerRef.current !== null) {
         window.clearTimeout(animTimerRef.current);
@@ -1358,13 +1444,13 @@ export function ReaderView({
                 </div>
 
                 <div>
-                  <p className="mb-1.5 font-medium opacity-70">翻頁效果（支援手勢拖曳）</p>
+                  <p className="mb-1.5 font-medium opacity-70">翻頁效果（支援雙向跟手拖曳）</p>
                   <div className="grid grid-cols-3 gap-1.5">
                     {(
                       [
+                        { id: 'curl', label: '仿真捲頁' },
+                        { id: 'cover', label: '平滑覆蓋' },
                         { id: 'flip', label: '立體翻書' },
-                        { id: 'cover', label: '覆蓋' },
-                        { id: 'curl', label: '捲角' },
                         { id: 'slide', label: '滑動' },
                         { id: 'none', label: '無' },
                       ] as { id: PageTurnEffect; label: string }[]
