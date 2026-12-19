@@ -125,6 +125,10 @@ function buildThemeRules(s: ReaderSettings) {
       '-webkit-writing-mode': isVertical ? 'vertical-rl !important' : 'horizontal-tb !important',
       'text-align': isVertical ? 'start' : 'justify',
       'box-sizing': 'border-box !important',
+      'user-select': 'none !important',
+      '-webkit-user-select': 'none !important',
+      '-webkit-touch-callout': 'none !important',
+      '-webkit-tap-highlight-color': 'transparent !important',
       ...(isScrolled
         ? {
             'padding-top': '18px !important',
@@ -138,6 +142,9 @@ function buildThemeRules(s: ReaderSettings) {
       color: `${t.text} !important`,
       'font-family': `${fontStack} !important`,
       'line-height': `${s.lineHeight} !important`,
+      'user-select': 'none !important',
+      '-webkit-user-select': 'none !important',
+      '-webkit-touch-callout': 'none !important',
     },
     a: {
       color: s.theme === 'dark' ? '#fbbf24 !important' : '#b45309 !important',
@@ -184,6 +191,8 @@ export function ReaderView({
   const scrubSettleRef = useRef<number | null>(null);
   const scrubCleanupRef = useRef<(() => void) | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTurnAtRef = useRef(0);
+  const lastSwipeTurnAtRef = useRef(0);
   const writingModeRef = useRef<WritingMode>(settings.writingMode);
   const flowModeRef = useRef<FlowMode>(settings.flowMode);
   const settingsRef = useRef<ReaderSettings>(settings);
@@ -296,6 +305,11 @@ export function ReaderView({
     async (visualDir: 'next' | 'prev') => {
       const r = renditionRef.current;
       if (!r) return;
+
+      const now = Date.now();
+      if (now - lastTurnAtRef.current < 300) return;
+      lastTurnAtRef.current = now;
+
       setShowChrome(false);
       setShowTypography(false);
       setShowHint(false);
@@ -621,6 +635,9 @@ export function ReaderView({
     );
 
     rendition.on('click', (e: MouseEvent) => {
+      // Ignore synthetic click emitted immediately after a touch swipe turn.
+      if (Date.now() - lastSwipeTurnAtRef.current < 450) return;
+
       // Allow clicking links inside the EPUB (e.g., internal TOC) without hijacking.
       const target = e.target as HTMLElement | null;
       if (target?.closest?.('a[href]')) return;
@@ -672,6 +689,7 @@ export function ReaderView({
       const dy = e.changedTouches[0].screenY - touchStartRef.current.y;
       touchStartRef.current = null;
       if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        lastSwipeTurnAtRef.current = Date.now();
         if (dx > 0) goPrev();
         else goNext();
       }
@@ -1214,7 +1232,7 @@ export function ReaderView({
       )}
 
       {/* Main reader viewport with generous safe-area margins */}
-      <main ref={mainRef} className="book-stage relative flex-1 overflow-hidden">
+      <main ref={mainRef} className="book-stage relative flex-1 select-none overflow-hidden">
         <div
           ref={viewerRef}
           className={`h-full w-full px-3 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(24px,env(safe-area-inset-top))] sm:px-10 sm:py-8 ${
