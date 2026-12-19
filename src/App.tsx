@@ -18,7 +18,9 @@ import {
   getAccessToken,
   hasValidAccessToken,
   initGoogleAuth,
+  loadSavedUserProfile,
   revokeAccessToken,
+  saveUserProfile,
 } from './services/googleAuth';
 import {
   loadRemoteSyncState,
@@ -151,32 +153,6 @@ export default function App() {
     }
   }, []);
 
-  // Load locally cached books and reading state for the last signed-in account on startup.
-  useEffect(() => {
-    let cancelled = false;
-    getLastAccountEmail()
-      .then(async (lastEmail) => {
-        if (cancelled) return;
-        activeEmailRef.current = lastEmail;
-        const [, localState] = await Promise.all([
-          refreshCachedMeta(lastEmail),
-          loadLocalSyncState(lastEmail, true),
-        ]);
-        if (cancelled) return;
-        setSyncState(localState);
-        syncStateRef.current = localState;
-      })
-      .catch((err) => {
-        console.error('Failed to initialize local storage:', err);
-      })
-      .finally(() => {
-        if (!cancelled) setBootLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshCachedMeta]);
-
   const scheduleCloudUpload = useCallback((nextState: SyncState) => {
     if (!hasValidAccessToken()) {
       setSyncStatus('offline');
@@ -254,7 +230,10 @@ export default function App() {
 
       const nextEmail = profile?.email?.trim().toLowerCase() || null;
       const prevEmail = activeEmailRef.current;
-      if (profile) setUserProfile(profile);
+      if (profile) {
+        setUserProfile(profile);
+        saveUserProfile(profile);
+      }
 
       // Isolate per-account local state so switching Google accounts never merges
       // another account's progress, bookmarks, or Drive folder into the new user's cloud.
@@ -296,12 +275,61 @@ export default function App() {
     }
   }, [refreshCachedMeta, refreshLibraryFromDrive]);
 
+  // Restore returning user's bookshelf immediately (no login gate until explicit sign-out),
+  // and auto-resume cloud sync when the cached 1-hour access token is still valid.
+  useEffect(() => {
+    let cancelled = false;
+    getLastAccountEmail()
+      .then(async (lastEmail) => {
+        if (cancelled) return;
+        const savedProfile = loadSavedUserProfile();
+        const effectiveEmail = lastEmail || savedProfile?.email?.trim().toLowerCase() || null;
+        activeEmailRef.current = effectiveEmail;
+
+        const [, localState] = await Promise.all([
+          refreshCachedMeta(effectiveEmail),
+          loadLocalSyncState(effectiveEmail, true),
+        ]);
+        if (cancelled) return;
+
+        setSyncState(localState);
+        syncStateRef.current = localState;
+
+        if (savedProfile) {
+          setUserProfile(savedProfile);
+        } else if (effectiveEmail) {
+          setUserProfile({ name: effectiveEmail, email: effectiveEmail });
+        }
+
+        const hasToken = hasValidAccessToken();
+        if (hasToken || effectiveEmail) {
+          setEnteredOffline(true);
+        }
+        if (hasToken) {
+          setDriveConnected(true);
+          syncAfterSignIn().catch(() => {});
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to initialize local storage:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setBootLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshCachedMeta, syncAfterSignIn]);
+
   const handleSignIn = async (): Promise<boolean> => {
     setSigningIn(true);
     setAuthError(null);
     setDriveError(null);
     try {
-      await getAccessToken({ interactive: true });
+      await getAccessToken({
+        interactive: true,
+        hint: activeEmailRef.current || undefined,
+      });
       setDriveConnected(true);
       setEnteredOffline(true);
       await syncAfterSignIn();

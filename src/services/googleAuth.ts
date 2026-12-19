@@ -18,7 +18,7 @@ declare global {
               error_description?: string;
             }) => void;
             error_callback?: (err: { type: string; message?: string }) => void;
-          }) => { requestAccessToken: (cfg?: { prompt?: string }) => void };
+          }) => { requestAccessToken: (cfg?: { prompt?: string; hint?: string }) => void };
           revoke: (token: string, done?: () => void) => void;
         };
       };
@@ -26,7 +26,7 @@ declare global {
   }
 }
 
-// Public OAuth 2.0 Web Client ID (not a secret; protected by Authorized JS origins + test users).
+// Public OAuth 2.0 Web Client ID (not a secret; protected by Authorized JS origins).
 const DEFAULT_CLIENT_ID =
   '419509732026-8uvfhp17dagsgvsdsdnrj3o1ohfco622.apps.googleusercontent.com';
 
@@ -38,17 +38,73 @@ export const SCOPES: string[] = [
 ];
 
 const DEFAULT_EXPIRY_S = 3599;
-const EXPIRY_BUFFER_S = 300;
+const EXPIRY_BUFFER_S = 180;
 const AUTH_TIMEOUT_MS = 60_000;
+const TOKEN_STORAGE_KEY = 'inkpage_oauth_token_v1';
+const PROFILE_STORAGE_KEY = 'inkpage_user_profile_v1';
 
-let tokenClient: { requestAccessToken: (cfg?: { prompt?: string }) => void } | null = null;
+let tokenClient: { requestAccessToken: (cfg?: { prompt?: string; hint?: string }) => void } | null =
+  null;
 let inFlightRequest: Promise<string> | null = null;
 let authInitialized = false;
-// In-memory only: NEVER localStorage, sessionStorage, or IndexedDB.
 let cachedAccessToken: string | null = null;
 let tokenExpiryTime: number | null = null;
 let pendingResolve: ((token: string) => void) | null = null;
 let pendingReject: ((err: Error) => void) | null = null;
+
+function restorePersistedToken(): void {
+  if (typeof window === 'undefined' || cachedAccessToken) return;
+  try {
+    const raw = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { token?: string; expiresAt?: number };
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token &&
+      typeof parsed.expiresAt === 'number' &&
+      Date.now() < parsed.expiresAt
+    ) {
+      cachedAccessToken = parsed.token;
+      tokenExpiryTime = parsed.expiresAt;
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors (e.g., private browsing).
+  }
+}
+
+export function loadSavedUserProfile(): UserProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    if (typeof parsed.email === 'string' && parsed.email) {
+      return {
+        name: parsed.name || parsed.email,
+        email: parsed.email,
+        picture: parsed.picture,
+      };
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null;
+}
+
+export function saveUserProfile(profile: UserProfile | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (profile && profile.email) {
+      window.localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    } else {
+      window.localStorage.removeItem(PROFILE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 function resolveClientId(): string {
   const envId = import.meta.env?.VITE_GOOGLE_CLIENT_ID?.trim();
@@ -58,10 +114,21 @@ function resolveClientId(): string {
 
 export function setAccessToken(token: string, expiresInSeconds = DEFAULT_EXPIRY_S): void {
   cachedAccessToken = token;
-  tokenExpiryTime = Date.now() + (expiresInSeconds - EXPIRY_BUFFER_S) * 1000;
+  tokenExpiryTime = Date.now() + Math.max(60, expiresInSeconds - EXPIRY_BUFFER_S) * 1000;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(
+        TOKEN_STORAGE_KEY,
+        JSON.stringify({ token, expiresAt: tokenExpiryTime })
+      );
+    }
+  } catch {
+    // Ignore storage errors.
+  }
 }
 
 export function initGoogleAuth(clientId = resolveClientId()): void {
+  restorePersistedToken();
   if (authInitialized || typeof window === 'undefined' || !window.google?.accounts?.oauth2) return;
   if (!clientId) return;
 
@@ -87,11 +154,19 @@ export function initGoogleAuth(clientId = resolveClientId()): void {
 }
 
 export function hasValidAccessToken(): boolean {
+  restorePersistedToken();
   return Boolean(cachedAccessToken && tokenExpiryTime && Date.now() < tokenExpiryTime);
 }
 
 export function clearAccessToken(): void {
   cachedAccessToken = tokenExpiryTime = null;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
   const reject = pendingReject;
   pendingResolve = pendingReject = inFlightRequest = null;
   reject?.(new Error('Authentication cleared'));
@@ -100,13 +175,14 @@ export function clearAccessToken(): void {
 export function revokeAccessToken(): void {
   const token = cachedAccessToken;
   clearAccessToken();
+  saveUserProfile(null);
   if (token && typeof window !== 'undefined' && window.google?.accounts?.oauth2) {
     window.google.accounts.oauth2.revoke(token, () => {});
   }
 }
 
 export async function getAccessToken(
-  options: { interactive?: boolean; prompt?: string } = { interactive: true }
+  options: { interactive?: boolean; prompt?: string; hint?: string } = { interactive: true }
 ): Promise<string> {
   if (hasValidAccessToken() && cachedAccessToken) return cachedAccessToken;
   if (!options.interactive) throw new Error('Not authenticated');
@@ -135,7 +211,10 @@ export async function getAccessToken(
       reject(e);
     };
     try {
-      client.requestAccessToken(options.prompt !== undefined ? { prompt: options.prompt } : {});
+      const cfg: { prompt?: string; hint?: string } = {};
+      if (options.prompt !== undefined) cfg.prompt = options.prompt;
+      if (options.hint) cfg.hint = options.hint;
+      client.requestAccessToken(cfg);
     } catch (err) {
       window.clearTimeout(tid);
       pendingResolve = pendingReject = inFlightRequest = null;

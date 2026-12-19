@@ -125,31 +125,38 @@ export function SettingsModal({
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {/* Account */}
           <section className="rounded-xl border border-stone-200 bg-stone-50/70 p-4">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="truncate text-sm font-semibold text-stone-900">
-                  {driveConnected ? userName || '已登入 Google 帳號' : '尚未連接 Google 帳號'}
+                  {userName || (driveConnected ? '已登入 Google 帳號' : '尚未連接 Google 帳號')}
                 </p>
                 <p className="truncate text-xs text-stone-500">
-                  {driveConnected ? userEmail : '目前僅瀏覽這台裝置已保存的書籍'}
+                  {userEmail
+                    ? driveConnected
+                      ? userEmail
+                      : `${userEmail}（雲端連線已休眠，可離線閱讀）`
+                    : '目前僅瀏覽這台裝置已保存的書籍'}
                 </p>
               </div>
-              {driveConnected ? (
-                <button
-                  type="button"
-                  onClick={onSignOut}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  登出
-                </button>
-              ) : (
-                <GoogleAuthorizeButton
-                  onClick={onConnectDrive}
-                  label="登入 Google"
-                  className="shrink-0 px-3 py-1.5 text-xs"
-                />
-              )}
+              <div className="flex shrink-0 items-center gap-2">
+                {!driveConnected && (
+                  <GoogleAuthorizeButton
+                    onClick={onConnectDrive}
+                    label={userEmail ? '重新連線' : '登入 Google'}
+                    className="shrink-0 px-3 py-1.5 text-xs"
+                  />
+                )}
+                {(driveConnected || Boolean(userEmail)) && (
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    登出
+                  </button>
+                )}
+              </div>
             </div>
             <p className="mt-2.5 text-xs text-stone-500">
               你的閱讀進度、書籤與排版偏好只會儲存在「你自己」的 Google 雲端硬碟專屬隱藏空間裡，不同帳號登入完全獨立、互不影響。
