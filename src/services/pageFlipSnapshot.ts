@@ -496,6 +496,7 @@ function createPaperCurlController(
 
   let currentP = 0;
   let rafId: number | null = null;
+  let safetyTid: number | null = null;
   let destroyed = false;
 
   const setProgress = (rawP: number) => {
@@ -545,6 +546,10 @@ function createPaperCurlController(
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
+    if (safetyTid !== null) {
+      window.clearTimeout(safetyTid);
+      safetyTid = null;
+    }
   };
 
   const destroy = () => {
@@ -567,9 +572,20 @@ function createPaperCurlController(
       onComplete?.();
       return;
     }
+    let completed = false;
+    const finishOnce = () => {
+      if (completed) return;
+      completed = true;
+      cancelAnimation();
+      if (!destroyed) setProgress(targetP);
+      onComplete?.();
+    };
     const startAt = performance.now();
     const step = (now: number) => {
-      if (destroyed) return;
+      if (destroyed || !stage.isConnected) {
+        finishOnce();
+        return;
+      }
       const t = Math.min(1, (now - startAt) / durationMs);
       const eased =
         easing === 'easeOut'
@@ -581,11 +597,11 @@ function createPaperCurlController(
       if (t < 1) {
         rafId = window.requestAnimationFrame(step);
       } else {
-        rafId = null;
-        onComplete?.();
+        finishOnce();
       }
     };
     rafId = window.requestAnimationFrame(step);
+    safetyTid = window.setTimeout(finishOnce, durationMs + 240);
   };
 
   setProgress(opts.initialProgress);
@@ -1222,6 +1238,7 @@ function createSpreadCurlController(
 
   let currentP = 0;
   let rafId: number | null = null;
+  let safetyTid: number | null = null;
   let destroyed = false;
 
   const setProgress = (rawP: number) => {
@@ -1298,6 +1315,10 @@ function createSpreadCurlController(
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
+    if (safetyTid !== null) {
+      window.clearTimeout(safetyTid);
+      safetyTid = null;
+    }
   };
 
   const destroy = () => {
@@ -1320,9 +1341,20 @@ function createSpreadCurlController(
       onComplete?.();
       return;
     }
+    let completed = false;
+    const finishOnce = () => {
+      if (completed) return;
+      completed = true;
+      cancelAnimation();
+      if (!destroyed) setProgress(targetP);
+      onComplete?.();
+    };
     const startAt = performance.now();
     const step = (now: number) => {
-      if (destroyed) return;
+      if (destroyed || !stage.isConnected) {
+        finishOnce();
+        return;
+      }
       const t = Math.min(1, (now - startAt) / durationMs);
       const eased =
         easing === 'easeOut'
@@ -1334,11 +1366,11 @@ function createSpreadCurlController(
       if (t < 1) {
         rafId = window.requestAnimationFrame(step);
       } else {
-        rafId = null;
-        onComplete?.();
+        finishOnce();
       }
     };
     rafId = window.requestAnimationFrame(step);
+    safetyTid = window.setTimeout(finishOnce, durationMs + 240);
   };
 
   setProgress(0);

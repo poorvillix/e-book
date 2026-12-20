@@ -674,14 +674,27 @@ export function ReaderView({
       if (iframeDoc.fonts?.ready) {
         return Promise.race([
           iframeDoc.fonts.ready.then(() => undefined),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 120)),
         ]);
       }
     });
 
     rendition.on('rendered', () => {
-      if (!cancelled) {
-        safeApplyTheme(rendition, settingsRef.current);
+      if (cancelled) return;
+      safeApplyTheme(rendition, settingsRef.current);
+      // If a chapter iframe swap occurred while a touch drag was still active, the old iframe
+      // that owned the touch sequence is gone and will never emit touchend; finish/clear it now
+      // so the page-turn overlay can never freeze on screen.
+      const activeDrag = touchStartRef.current;
+      if (activeDrag && !activeDrag.ended && !activeDrag.deferredNav) {
+        activeDrag.ended = true;
+        touchStartRef.current = null;
+        if (activeDrag.dragHandle) {
+          activeDrag.dragHandle.finish(true);
+        } else if (activeDrag.backStage) {
+          activeDrag.backStage.remove();
+          activeDrag.backStage = null;
+        }
       }
     });
 
@@ -704,10 +717,15 @@ export function ReaderView({
         }
 
         const startTarget = currentCfiRef.current || undefined;
-        await rendition.display(startTarget);
+        try {
+          await rendition.display(startTarget);
+        } catch {
+          if (startTarget) {
+            await rendition.display();
+          }
+        }
         if (!cancelled) {
           setReady(true);
-          safeApplyTheme(rendition, settingsRef.current);
         }
 
         if (!bookRecord.locationsJson && !cancelled) {
@@ -744,8 +762,10 @@ export function ReaderView({
         if (book.locations.length() > 0) {
           const computed = book.locations.percentageFromCfi(cfi);
           pct = Number.isFinite(computed) ? computed : 0;
-        } else if (typeof location?.start?.percentage === 'number') {
+        } else if (typeof location?.start?.percentage === 'number' && location.start.percentage > 0) {
           pct = location.start.percentage;
+        } else if (initialProgress?.cfi === cfi && initialProgress.percentage > 0) {
+          pct = initialProgress.percentage;
         }
         const ch = findChapterTitle(tocRef.current, location?.start?.href);
         setPercentage(pct);
@@ -795,24 +815,73 @@ export function ReaderView({
 
     const isCrossingChapter = (goBack: boolean): boolean => {
       try {
+        // Mirror epub.js default manager's exact next()/prev() boundary checks first,
+        // because displayed.page / displayed.total can disagree by 1 page due to subpixel rounding.
+        const mgr = (
+          rendition as unknown as {
+            manager?: {
+              isPaginated?: boolean;
+              container?: HTMLElement;
+              layout?: { delta?: number };
+              settings?: { axis?: string; direction?: string; rtlScrollType?: string };
+            };
+          }
+        ).manager;
+        const containerEl = mgr?.container;
+        if (mgr?.isPaginated && containerEl) {
+          const axis = mgr.settings?.axis || 'horizontal';
+          const dir = mgr.settings?.direction;
+          const delta = mgr.layout?.delta ?? containerEl.offsetWidth;
+          if (axis === 'horizontal' && (!dir || dir === 'ltr')) {
+            if (goBack) {
+              if (containerEl.scrollLeft <= 2) return true;
+            } else {
+              if (containerEl.scrollLeft + containerEl.offsetWidth + delta > containerEl.scrollWidth - 2) {
+                return true;
+              }
+            }
+          } else if (axis === 'horizontal' && dir === 'rtl') {
+            if (mgr.settings?.rtlScrollType === 'default') {
+              if (goBack) {
+                if (containerEl.scrollLeft + containerEl.offsetWidth >= containerEl.scrollWidth - 2) {
+                  return true;
+                }
+              } else if (containerEl.scrollLeft <= 2) {
+                return true;
+              }
+            } else {
+              if (goBack) {
+                if (containerEl.scrollLeft >= -2) return true;
+              } else if (containerEl.scrollLeft - delta <= -containerEl.scrollWidth + 2) {
+                return true;
+              }
+            }
+          } else if (axis === 'vertical') {
+            if (goBack) {
+              if (containerEl.scrollTop <= 2) return true;
+            } else if (containerEl.scrollTop + containerEl.offsetHeight >= containerEl.scrollHeight - 2) {
+              return true;
+            }
+          }
+        }
+
         const loc = rendition.currentLocation() as unknown as {
           start?: { displayed?: { page?: number; total?: number } };
           end?: { displayed?: { page?: number; total?: number } };
         };
         if (goBack) {
           const startPage = loc?.start?.displayed?.page;
-          return typeof startPage === 'number' && startPage <= 1;
+          if (typeof startPage !== 'number') return true;
+          return startPage <= 1;
         }
         const endPage = loc?.end?.displayed?.page;
         const endTotal = loc?.end?.displayed?.total;
-        return (
-          typeof endPage === 'number' &&
-          typeof endTotal === 'number' &&
-          endTotal > 0 &&
-          endPage >= endTotal
-        );
+        if (typeof endPage !== 'number' || typeof endTotal !== 'number' || endTotal <= 0) {
+          return true;
+        }
+        return endPage >= endTotal;
       } catch {
-        return false;
+        return true;
       }
     };
 
@@ -1079,6 +1148,7 @@ export function ReaderView({
       }
     };
     window.addEventListener('blur', handleInterruptedDrag);
+    window.addEventListener('touchcancel', handleInterruptedDrag);
     document.addEventListener('visibilitychange', handleInterruptedDrag);
 
     // Mouse drag (desktop — same direction semantics as touch)
@@ -1141,6 +1211,7 @@ export function ReaderView({
       mouseDragging = false;
       endDragRef.current = null;
       window.removeEventListener('blur', handleInterruptedDrag);
+      window.removeEventListener('touchcancel', handleInterruptedDrag);
       document.removeEventListener('visibilitychange', handleInterruptedDrag);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);

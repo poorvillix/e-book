@@ -32,7 +32,6 @@ const DEFAULT_CLIENT_ID =
 
 export const SCOPES: string[] = [
   'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.appdata',
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
 ];

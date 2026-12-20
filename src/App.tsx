@@ -22,12 +22,6 @@ import {
   revokeAccessToken,
   saveUserProfile,
 } from './services/googleAuth';
-import {
-  loadRemoteSyncState,
-  mergeSyncStates,
-  resetAppDataFileCache,
-  saveRemoteSyncState,
-} from './services/appDataSync';
 import { downloadEpubFile, scanLibraryFolder } from './services/driveService';
 import {
   clearAllCachedBooks,
@@ -35,11 +29,14 @@ import {
   formatBytes,
   getCachedBook,
   getLastAccountEmail,
+  getLastOpenBookId,
   listCachedBooks,
   loadLocalSyncState,
   saveCachedBook,
   saveLocalSyncState,
+  saveLocalSyncStateSync,
   setLastAccountEmail,
+  setLastOpenBookId,
 } from './services/bookCache';
 import { extractEpubMetadata, stripEpubExtension } from './services/epubMeta';
 import {
@@ -96,17 +93,11 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'offline' | 'error'>(
-    'offline'
-  );
 
   const [syncState, setSyncState] = useState<SyncState>(EMPTY_SYNC_STATE);
   const syncStateRef = useRef<SyncState>(EMPTY_SYNC_STATE);
   syncStateRef.current = syncState;
 
-  const uploadTimerRef = useRef<number | null>(null);
-  const dirtyCloudRef = useRef(false);
-  const lastRemotePullAtRef = useRef(0);
   const downloadAbortRef = useRef<AbortController | null>(null);
 
   const [driveBooks, setDriveBooks] = useState<DriveBookFile[]>([]);
@@ -120,8 +111,6 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
 
   const [openingBook, setOpeningBook] = useState<CachedBookRecord | null>(null);
-  const openingBookRef = useRef<CachedBookRecord | null>(null);
-  openingBookRef.current = openingBook;
   const [downloading, setDownloading] = useState<{
     bookId: string;
     title: string;
@@ -157,115 +146,16 @@ export default function App() {
     }
   }, []);
 
-  const uploadStateNow = useCallback(async (stateToUpload: SyncState) => {
-    if (!hasValidAccessToken()) {
-      setSyncStatus('offline');
-      return;
-    }
-    try {
-      await saveRemoteSyncState(stateToUpload);
-      dirtyCloudRef.current = false;
-      lastRemotePullAtRef.current = Date.now();
-      setSyncStatus('synced');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '同步進度失敗';
-      if (msg.includes('401') || msg.includes('Not authenticated')) {
-        setDriveConnected(false);
-        setSyncStatus('offline');
-        setDriveError('登入授權已過期，請重新登入以同步進度與書庫。');
-      } else {
-        setSyncStatus('error');
-        setDriveError(msg);
-      }
-    }
+  const commitStateUpdate = useCallback((updater: (prev: SyncState) => SyncState) => {
+    const next = updater(syncStateRef.current);
+    syncStateRef.current = next;
+    // Write synchronously to localStorage first so closing the phone/tab never loses progress.
+    saveLocalSyncStateSync(next);
+    saveLocalSyncState(next, activeEmailRef.current).catch((err) =>
+      console.error('Local save failed:', err)
+    );
+    setSyncState(next);
   }, []);
-
-  const scheduleCloudUpload = useCallback(
-    (nextState: SyncState) => {
-      dirtyCloudRef.current = true;
-      if (!hasValidAccessToken()) {
-        setSyncStatus('offline');
-        return;
-      }
-      setSyncStatus('syncing');
-      if (uploadTimerRef.current !== null) {
-        window.clearTimeout(uploadTimerRef.current);
-      }
-      uploadTimerRef.current = window.setTimeout(() => {
-        uploadTimerRef.current = null;
-        void uploadStateNow(nextState);
-      }, 800);
-    },
-    [uploadStateNow]
-  );
-
-  // Immediately flush pending cloud upload when hiding/closing tab or PWA, and lightly pull
-  // remote progress JSON (with 30s cooldown) when returning to the bookshelf from another device.
-  useEffect(() => {
-    const flushPendingUpload = () => {
-      if (!dirtyCloudRef.current || !hasValidAccessToken()) return;
-      if (uploadTimerRef.current !== null) {
-        window.clearTimeout(uploadTimerRef.current);
-        uploadTimerRef.current = null;
-      }
-      void uploadStateNow(syncStateRef.current);
-    };
-
-    const pullRemoteProgressOnReturn = async () => {
-      if (openingBookRef.current || !hasValidAccessToken()) return;
-      const now = Date.now();
-      if (now - lastRemotePullAtRef.current < 30_000) return;
-      lastRemotePullAtRef.current = now;
-      try {
-        const remote = await loadRemoteSyncState();
-        const { merged, localHadNewer } = mergeSyncStates(syncStateRef.current, remote);
-        setSyncState(merged);
-        syncStateRef.current = merged;
-        await saveLocalSyncState(merged, activeEmailRef.current);
-        if (localHadNewer || dirtyCloudRef.current) {
-          await saveRemoteSyncState(merged);
-          dirtyCloudRef.current = false;
-        }
-        setSyncStatus('synced');
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('401') || msg.includes('Not authenticated')) {
-          setDriveConnected(false);
-          setSyncStatus('offline');
-        }
-      }
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        flushPendingUpload();
-      } else if (document.visibilityState === 'visible') {
-        void pullRemoteProgressOnReturn();
-      }
-    };
-
-    window.addEventListener('pagehide', flushPendingUpload);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      window.removeEventListener('pagehide', flushPendingUpload);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [uploadStateNow]);
-
-  const commitStateUpdate = useCallback(
-    (updater: (prev: SyncState) => SyncState) => {
-      setSyncState((prev) => {
-        const next = updater(prev);
-        syncStateRef.current = next;
-        saveLocalSyncState(next, activeEmailRef.current).catch((err) =>
-          console.error('Local save failed:', err)
-        );
-        scheduleCloudUpload(next);
-        return next;
-      });
-    },
-    [scheduleCloudUpload]
-  );
 
   const refreshLibraryFromDrive = useCallback(async (folderId: string) => {
     if (!folderId || !hasValidAccessToken()) return;
@@ -278,7 +168,6 @@ export default function App() {
       const msg = err instanceof Error ? err.message : '掃描書庫資料夾失敗';
       if (msg.includes('401') || msg.includes('Not authenticated')) {
         setDriveConnected(false);
-        setSyncStatus('offline');
       }
       setDriveError(msg);
     } finally {
@@ -286,66 +175,38 @@ export default function App() {
     }
   }, []);
 
-  const syncAfterSignIn = useCallback(async () => {
-    setSyncStatus('syncing');
+  const connectAfterSignIn = useCallback(async () => {
     setDriveError(null);
     try {
-      const [profile, remote] = await Promise.all([
-        fetchUserProfile().catch(() => null),
-        loadRemoteSyncState(),
-      ]);
-
+      const profile = await fetchUserProfile().catch(() => null);
       const nextEmail = profile?.email?.trim().toLowerCase() || null;
-      const prevEmail = activeEmailRef.current;
       if (profile) {
         setUserProfile(profile);
         saveUserProfile(profile);
       }
 
-      // Isolate per-account local state so switching Google accounts never merges
-      // another account's progress, bookmarks, or Drive folder into the new user's cloud.
-      let baseLocalState = syncStateRef.current;
       if (nextEmail) {
-        const isFirstMigration = !prevEmail;
-        if (nextEmail !== prevEmail) {
-          baseLocalState = await loadLocalSyncState(nextEmail, isFirstMigration);
-        }
         activeEmailRef.current = nextEmail;
         await setLastAccountEmail(nextEmail).catch(() => {});
         await refreshCachedMeta(nextEmail);
       }
 
-      const { merged, localHadNewer } = mergeSyncStates(baseLocalState, remote);
-      setSyncState(merged);
-      syncStateRef.current = merged;
-      await saveLocalSyncState(merged, nextEmail);
-
-      if (localHadNewer) {
-        await saveRemoteSyncState(merged);
-      }
-      dirtyCloudRef.current = false;
-      lastRemotePullAtRef.current = Date.now();
-      setSyncStatus('synced');
-
-      if (merged.settings.rootFolderId) {
-        await refreshLibraryFromDrive(merged.settings.rootFolderId);
+      const folderId = syncStateRef.current.settings.rootFolderId;
+      if (folderId) {
+        await refreshLibraryFromDrive(folderId);
       } else {
         setDriveBooks([]);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '同步資料失敗';
+      const msg = err instanceof Error ? err.message : '連線書庫失敗';
       if (msg.includes('401') || msg.includes('Not authenticated')) {
         setDriveConnected(false);
-        setSyncStatus('offline');
-      } else {
-        setSyncStatus('error');
       }
       setDriveError(msg);
     }
   }, [refreshCachedMeta, refreshLibraryFromDrive]);
 
-  // Restore returning user's bookshelf immediately (no login gate until explicit sign-out),
-  // and auto-resume cloud sync when the cached 1-hour access token is still valid.
+  // Restore local state and reopen the last active book (if closed while reading).
   useEffect(() => {
     let cancelled = false;
     getLastAccountEmail()
@@ -370,13 +231,24 @@ export default function App() {
           setUserProfile({ name: effectiveEmail, email: effectiveEmail });
         }
 
+        const lastOpenId = getLastOpenBookId();
+        if (lastOpenId) {
+          const cached = await getCachedBook(lastOpenId).catch(() => null);
+          if (!cancelled && cached) {
+            setEnteredOffline(true);
+            setOpeningBook(cached);
+          } else if (!cancelled && !cached) {
+            setLastOpenBookId(null);
+          }
+        }
+
         const hasToken = hasValidAccessToken();
         if (hasToken || effectiveEmail) {
           setEnteredOffline(true);
         }
         if (hasToken) {
           setDriveConnected(true);
-          syncAfterSignIn().catch(() => {});
+          connectAfterSignIn().catch(() => {});
         }
       })
       .catch((err) => {
@@ -388,7 +260,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshCachedMeta, syncAfterSignIn]);
+  }, [refreshCachedMeta, connectAfterSignIn]);
 
   const handleSignIn = async (): Promise<boolean> => {
     setSigningIn(true);
@@ -401,7 +273,7 @@ export default function App() {
       });
       setDriveConnected(true);
       setEnteredOffline(true);
-      await syncAfterSignIn();
+      await connectAfterSignIn();
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '登入失敗，請再試一次。';
@@ -420,24 +292,17 @@ export default function App() {
   };
 
   const handleSignOut = () => {
-    if (uploadTimerRef.current !== null) {
-      window.clearTimeout(uploadTimerRef.current);
-      uploadTimerRef.current = null;
-    }
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
     revokeAccessToken();
     clearAccessToken();
-    resetAppDataFileCache();
+    setLastOpenBookId(null);
     activeEmailRef.current = null;
     setLastAccountEmail(null).catch(() => {});
     setDriveConnected(false);
     setUserProfile(null);
     setDriveBooks([]);
     setActiveFolderId(null);
-    setSyncState(EMPTY_SYNC_STATE);
-    syncStateRef.current = EMPTY_SYNC_STATE;
-    setSyncStatus('offline');
     setShowSettings(false);
     setEnteredOffline(false);
     refreshCachedMeta(null).catch(() => {});
@@ -664,6 +529,7 @@ export default function App() {
       if (!forceRedownload) {
         const cached = await getCachedBook(book.id);
         if (cached) {
+          setLastOpenBookId(cached.id);
           setOpeningBook(cached);
           return;
         }
@@ -713,6 +579,7 @@ export default function App() {
 
       await saveCachedBook(record);
       await refreshCachedMeta();
+      setLastOpenBookId(record.id);
       setOpeningBook(record);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -721,7 +588,6 @@ export default function App() {
       const msg = err instanceof Error ? err.message : '下載或開啟書籍失敗';
       if (msg.includes('401') || msg.includes('Not authenticated')) {
         setDriveConnected(false);
-        setSyncStatus('offline');
       }
       setDriveError(msg);
     } finally {
@@ -733,18 +599,24 @@ export default function App() {
   };
 
   const handleDeleteCachedBook = async (id: string) => {
+    if (getLastOpenBookId() === id) {
+      setLastOpenBookId(null);
+    }
     await deleteCachedBook(id);
     await refreshCachedMeta();
   };
 
   const handleClearAllCache = async () => {
+    setLastOpenBookId(null);
     await clearAllCachedBooks(activeEmailRef.current);
     await refreshCachedMeta();
   };
 
-  const handleManualSync = async () => {
+  const handleManualRefresh = async () => {
     if (!driveConnected) return;
-    await syncAfterSignIn();
+    if (settings.rootFolderId) {
+      await refreshLibraryFromDrive(settings.rootFolderId);
+    }
   };
 
   if (bootLoading) {
@@ -765,7 +637,7 @@ export default function App() {
           </div>
           <h1 className="font-serif-tc text-3xl font-bold tracking-tight text-stone-900">靜閱</h1>
           <p className="mt-2 text-sm text-stone-500">
-            你的私人電子書架。登入 Google 後即可讀取專屬資料夾中的 EPUB 小說，下載保存於這台裝置，並跨裝置同步閱讀進度。
+            你的私人電子書架。登入 Google 後即可讀取專屬資料夾中的 EPUB 小說，下載並保存閱讀進度在這台裝置上。
           </p>
 
           {authError && (
@@ -798,7 +670,7 @@ export default function App() {
           </div>
 
           <p className="mt-5 text-[11px] leading-relaxed text-stone-400">
-            僅請求 Google 雲端硬碟「唯讀」權限來讀取小說，不會修改或刪除你的檔案；閱讀進度會儲存在你自己的專屬隱藏空間中。
+            僅請求 Google 雲端硬碟「唯讀」權限來讀取小說，不會修改或刪除你的檔案；閱讀進度與設定會保存在這台裝置本機。
           </p>
         </div>
       </div>
@@ -813,7 +685,10 @@ export default function App() {
         initialProgress={progressMap[openingBook.id]}
         settings={settings}
         bookmarks={bookmarks}
-        onClose={() => setOpeningBook(null)}
+        onClose={() => {
+          setLastOpenBookId(null);
+          setOpeningBook(null);
+        }}
         onUpdateSettings={handleUpdateSettings}
         onSaveProgress={handleSaveProgress}
         onAddBookmark={handleAddBookmark}
@@ -949,15 +824,13 @@ export default function App() {
             {driveConnected && (
               <button
                 type="button"
-                onClick={handleManualSync}
-                disabled={scanning || syncStatus === 'syncing'}
+                onClick={handleManualRefresh}
+                disabled={scanning}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 shadow-xs hover:bg-stone-50 disabled:opacity-50"
-                title="重新整理書庫並同步進度"
+                title="重新整理雲端書庫清單"
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${scanning || syncStatus === 'syncing' ? 'animate-spin' : ''}`}
-                />
-                <span className="hidden sm:inline">同步</span>
+                <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">重新整理</span>
               </button>
             )}
             <button
@@ -1051,14 +924,14 @@ export default function App() {
               <HardDrive className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
               <div className="text-xs text-amber-950">
                 <p className="font-semibold">
-                  目前為離線模式：已保存的書籍可直接閱讀，登入 Google 後會自動同步進度與新書清單
+                  目前為離線模式：已保存的書籍可直接閱讀，登入 Google 後可瀏覽並下載雲端新書
                 </p>
               </div>
             </div>
             <GoogleAuthorizeButton
               onClick={handleSignIn}
               disabled={signingIn}
-              label={signingIn ? '登入中...' : '登入並同步'}
+              label={signingIn ? '登入中...' : '登入 Google'}
               className="px-4 py-2 text-xs"
             />
           </section>
@@ -1223,7 +1096,7 @@ export default function App() {
                 <div className="rounded-3xl border border-dashed border-stone-300 bg-white/60 py-14 text-center text-sm text-stone-500">
                   {searchQuery || filterMode === 'cached'
                     ? '找不到符合條件的書籍。'
-                    : '目前主資料夾中還沒有 .epub 檔案，拖曳檔案進去後點右上角「同步」即可！'}
+                    : '目前主資料夾中還沒有 .epub 檔案，拖曳檔案進去後點右上角「重新整理」即可！'}
                 </div>
               )}
 
@@ -1292,7 +1165,6 @@ export default function App() {
         userName={userProfile?.name || ''}
         rootFolderName={settings.rootFolderName}
         driveConnected={driveConnected}
-        syncStatus={syncStatus}
         onConnectDrive={handleSignIn}
         onChangeFolder={() => setShowFolderPicker(true)}
         onSignOut={handleSignOut}

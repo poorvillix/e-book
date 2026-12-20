@@ -156,6 +156,9 @@ export async function setLastAccountEmail(email: string | null): Promise<void> {
   });
 }
 
+const LOCAL_STATE_STORAGE_KEY = 'inkpage_local_state_v1';
+const LAST_OPEN_BOOK_STORAGE_KEY = 'inkpage_last_open_book_v1';
+
 function normalizeSyncState(parsed: Partial<SyncState> | undefined): SyncState {
   if (!parsed) {
     return {
@@ -176,34 +179,111 @@ function normalizeSyncState(parsed: Partial<SyncState> | undefined): SyncState {
   };
 }
 
+export function loadLocalSyncStateSync(): SyncState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SyncState>;
+    return normalizeSyncState(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalSyncStateSync(state: SyncState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_STATE_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota / private browsing errors; IndexedDB backup still runs.
+  }
+}
+
+export function getLastOpenBookId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const id = window.localStorage.getItem(LAST_OPEN_BOOK_STORAGE_KEY);
+    return id && id.trim() ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastOpenBookId(bookId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (bookId) {
+      window.localStorage.setItem(LAST_OPEN_BOOK_STORAGE_KEY, bookId);
+    } else {
+      window.localStorage.removeItem(LAST_OPEN_BOOK_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export async function loadLocalSyncState(
   accountEmail?: string | null,
   allowLegacyFallback = false
 ): Promise<SyncState> {
-  const db = await openCacheDb();
-  const key = stateKeyForAccount(accountEmail);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_STATE, 'readonly');
-    const store = tx.objectStore(STORE_STATE);
-    const req = store.get(key);
-    req.onsuccess = () => {
-      const parsed = req.result as Partial<SyncState> | undefined;
-      if (parsed || !allowLegacyFallback || key === STATE_KEY_LEGACY) {
-        resolve(normalizeSyncState(parsed));
-        return;
-      }
-      const legacyReq = store.get(STATE_KEY_LEGACY);
-      legacyReq.onsuccess = () => resolve(normalizeSyncState(legacyReq.result as Partial<SyncState> | undefined));
-      legacyReq.onerror = () => reject(legacyReq.error);
-    };
-    req.onerror = () => reject(req.error);
-  });
+  const fromLocalStorage = loadLocalSyncStateSync();
+
+  let fromIdb: SyncState | null = null;
+  try {
+    const db = await openCacheDb();
+    const key = stateKeyForAccount(accountEmail);
+    fromIdb = await new Promise<SyncState | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_STATE, 'readonly');
+      const store = tx.objectStore(STORE_STATE);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const parsed = req.result as Partial<SyncState> | undefined;
+        if (parsed) {
+          resolve(normalizeSyncState(parsed));
+          return;
+        }
+        if (!allowLegacyFallback) {
+          resolve(null);
+          return;
+        }
+        const legacyReq = store.get(STATE_KEY_LEGACY);
+        legacyReq.onsuccess = () => {
+          const legacyParsed = legacyReq.result as Partial<SyncState> | undefined;
+          resolve(legacyParsed ? normalizeSyncState(legacyParsed) : null);
+        };
+        legacyReq.onerror = () => reject(legacyReq.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    fromIdb = null;
+  }
+
+  let best: SyncState;
+  if (fromLocalStorage && fromIdb) {
+    best = fromLocalStorage.updatedAt >= fromIdb.updatedAt ? fromLocalStorage : fromIdb;
+  } else if (fromLocalStorage) {
+    best = fromLocalStorage;
+  } else if (fromIdb) {
+    best = fromIdb;
+  } else {
+    best = normalizeSyncState(undefined);
+  }
+
+  // Keep localStorage seeded so future loads and synchronous writes stay consistent.
+  if (best.updatedAt > 0 && (!fromLocalStorage || best.updatedAt > fromLocalStorage.updatedAt)) {
+    saveLocalSyncStateSync(best);
+  }
+
+  return best;
 }
 
 export async function saveLocalSyncState(
   state: SyncState,
   accountEmail?: string | null
 ): Promise<void> {
+  saveLocalSyncStateSync(state);
   const db = await openCacheDb();
   const key = stateKeyForAccount(accountEmail);
   return new Promise((resolve, reject) => {

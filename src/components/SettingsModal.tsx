@@ -1,10 +1,7 @@
 import React, { useState } from 'react';
 import {
-  CheckCircle2,
-  CloudOff,
   FolderCog,
   HardDriveDownload,
-  Loader2,
   LogOut,
   RefreshCw,
   Trash2,
@@ -22,7 +19,6 @@ interface SettingsModalProps {
   userName: string;
   rootFolderName: string;
   driveConnected: boolean;
-  syncStatus: 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
   onConnectDrive: () => void;
   onChangeFolder: () => void;
   onSignOut: () => void;
@@ -38,7 +34,6 @@ export function SettingsModal({
   userName,
   rootFolderName,
   driveConnected,
-  syncStatus,
   onConnectDrive,
   onChangeFolder,
   onSignOut,
@@ -72,31 +67,6 @@ export function SettingsModal({
     }
   };
 
-  const renderSyncBadge = () => {
-    if (syncStatus === 'syncing') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-medium text-amber-800">
-          <Loader2 className="h-3 w-3 animate-spin" />
-          同步進度中
-        </span>
-      );
-    }
-    if (syncStatus === 'synced') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800">
-          <CheckCircle2 className="h-3 w-3" />
-          已同步至雲端
-        </span>
-      );
-    }
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-stone-200 px-2.5 py-0.5 text-[11px] font-medium text-stone-700">
-        <CloudOff className="h-3 w-3" />
-        本機離線模式
-      </span>
-    );
-  };
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
@@ -110,7 +80,6 @@ export function SettingsModal({
             <h2 id="settings-title" className="text-base font-semibold text-stone-900">
               設定與離線快取
             </h2>
-            {renderSyncBadge()}
           </div>
           <button
             type="button"
@@ -159,7 +128,7 @@ export function SettingsModal({
               </div>
             </div>
             <p className="mt-2.5 text-xs text-stone-500">
-              你的閱讀進度、書籤與排版偏好只會儲存在「你自己」的 Google 雲端硬碟專屬隱藏空間裡，不同帳號登入完全獨立、互不影響。
+              閱讀進度、書籤與排版偏好僅儲存在這台裝置本機，不會跨裝置同步；Google 帳號僅用於唯讀下載你的雲端硬碟書庫。
             </p>
           </section>
 
