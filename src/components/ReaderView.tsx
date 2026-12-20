@@ -724,6 +724,64 @@ export function ReaderView({
             await rendition.display();
           }
         }
+        // Patch epub.js default manager.next() so subpixel rounding or column-gap/delta
+        // never makes `scrollLeft + offsetWidth + delta > scrollWidth` skip the last page
+        // of a chapter and jump straight into the next chapter.
+        const mgrAny = (
+          rendition as unknown as {
+            manager?: {
+              __inkpageNextPatched?: boolean;
+              isPaginated?: boolean;
+              views?: { length?: number };
+              container?: HTMLElement;
+              layout?: { delta?: number; height?: number };
+              settings?: { axis?: string; direction?: string; rtlScrollType?: string };
+              next?: () => unknown;
+              scrollBy?: (x: number, y: number, silent?: boolean) => void;
+            };
+          }
+        ).manager;
+        if (mgrAny && typeof mgrAny.next === 'function' && !mgrAny.__inkpageNextPatched) {
+          mgrAny.__inkpageNextPatched = true;
+          const origNext = mgrAny.next.bind(mgrAny);
+          mgrAny.next = function () {
+            const c = this.container;
+            if (!this.isPaginated || !this.views?.length || !c || typeof this.scrollBy !== 'function') {
+              return origNext();
+            }
+            const axis = this.settings?.axis || 'horizontal';
+            const dir = this.settings?.direction;
+            const delta = this.layout?.delta ?? c.offsetWidth;
+            if (axis === 'horizontal' && (!dir || dir === 'ltr')) {
+              const remaining = c.scrollWidth - c.offsetWidth - c.scrollLeft;
+              if (remaining > 2) {
+                this.scrollBy(Math.min(delta, remaining), 0, true);
+                return;
+              }
+            } else if (axis === 'horizontal' && dir === 'rtl') {
+              if (this.settings?.rtlScrollType === 'default') {
+                if (c.scrollLeft > 2) {
+                  this.scrollBy(Math.min(delta, c.scrollLeft), 0, true);
+                  return;
+                }
+                if (c.scrollLeft > 0) c.scrollLeft = 0;
+              } else {
+                const remaining = c.scrollWidth - c.offsetWidth - Math.abs(c.scrollLeft);
+                if (remaining > 2) {
+                  this.scrollBy(Math.min(delta, remaining), 0, true);
+                  return;
+                }
+              }
+            } else if (axis === 'vertical') {
+              const remaining = c.scrollHeight - c.offsetHeight - c.scrollTop;
+              if (remaining > 2) {
+                this.scrollBy(0, Math.min(this.layout?.height ?? c.offsetHeight, remaining), true);
+                return;
+              }
+            }
+            return origNext();
+          };
+        }
         if (!cancelled) {
           setReady(true);
         }
@@ -831,37 +889,30 @@ export function ReaderView({
         if (mgr?.isPaginated && containerEl) {
           const axis = mgr.settings?.axis || 'horizontal';
           const dir = mgr.settings?.direction;
-          const delta = mgr.layout?.delta ?? containerEl.offsetWidth;
           if (axis === 'horizontal' && (!dir || dir === 'ltr')) {
             if (goBack) {
-              if (containerEl.scrollLeft <= 2) return true;
-            } else {
-              if (containerEl.scrollLeft + containerEl.offsetWidth + delta > containerEl.scrollWidth - 2) {
-                return true;
-              }
+              return containerEl.scrollLeft <= 2;
             }
+            return containerEl.scrollLeft + containerEl.offsetWidth >= containerEl.scrollWidth - 2;
           } else if (axis === 'horizontal' && dir === 'rtl') {
             if (mgr.settings?.rtlScrollType === 'default') {
               if (goBack) {
-                if (containerEl.scrollLeft + containerEl.offsetWidth >= containerEl.scrollWidth - 2) {
-                  return true;
-                }
-              } else if (containerEl.scrollLeft <= 2) {
-                return true;
+                return containerEl.scrollLeft + containerEl.offsetWidth >= containerEl.scrollWidth - 2;
               }
-            } else {
-              if (goBack) {
-                if (containerEl.scrollLeft >= -2) return true;
-              } else if (containerEl.scrollLeft - delta <= -containerEl.scrollWidth + 2) {
-                return true;
-              }
+              return containerEl.scrollLeft <= 2;
             }
+            if (goBack) {
+              return containerEl.scrollLeft >= -2;
+            }
+            return (
+              Math.abs(containerEl.scrollLeft) + containerEl.offsetWidth >=
+              containerEl.scrollWidth - 2
+            );
           } else if (axis === 'vertical') {
             if (goBack) {
-              if (containerEl.scrollTop <= 2) return true;
-            } else if (containerEl.scrollTop + containerEl.offsetHeight >= containerEl.scrollHeight - 2) {
-              return true;
+              return containerEl.scrollTop <= 2;
             }
+            return containerEl.scrollTop + containerEl.offsetHeight >= containerEl.scrollHeight - 2;
           }
         }
 
