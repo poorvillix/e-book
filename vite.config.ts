@@ -66,6 +66,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+        navigateFallbackDenylist: [/\/(privacy|terms)\.html$/i],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
